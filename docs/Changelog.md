@@ -1,6 +1,6 @@
 # s3dlio Changelog
 
-## [0.10.2] - Unreleased
+## Version 0.10.2 — Bug fixes: every byte of a `direct://` object goes through O_DIRECT (#296); a failed multipart upload is aborted before the error is returned (#309); `compressed_bytes` is the stored size on every backend (#225); intermittent `test_direct_put_cancel_intact` (#299)
 
 ### Fixed — `direct://` objects of any size go through O_DIRECT (#296)
 
@@ -40,7 +40,7 @@ fixed 100 ms sleep that blocked a runtime worker, before they had reached the po
 node and waits until both PUTs are really queued. To make that observable `BounceStats` has a new field `waiting`: the
 number of requests queued for bounce buffers right now.
 
-### Fixed — a failed `put_multipart` returns only after its upload was aborted
+### Fixed — a failed `put_multipart` returns only after its upload was aborted (#309)
 
 When a part of `ObjectStore::put_multipart` (or a buffered S3 writer's `finalize`) failed, the error came back while the
 `AbortMultipartUpload` was still only spawned in the background (0.10.1 made the sink's `Drop` stop waiting, #303). A
@@ -61,6 +61,18 @@ only known once the compressor's frame is closed, so `ObjectWriter` has a new pr
 (a no-op for writers that do not compress; `finalize()` calls it itself): call it before reading `compressed_bytes()`
 when you need the final number and `finalize()` would consume the writer first. Writing after `finish_compression()` is
 an error. The Python `finalize()` returns `(bytes_written, compressed_bytes)` with the true compressed size.
+
+### Validation
+
+- Rust: `cargo fmt`; clippy with `-D warnings` (default, `full-backends`, `arrow-backend`); the full default-feature
+  test run (2041 passed, 0 failed, 60 ignored, 231 test binaries); the library tests with `full-backends` (1228
+  passed) and with `arrow-backend` (975 passed); `test_direct_put_cancel_intact` 20 runs in a row on a 2-NUMA-node
+  host (20 passed).
+- Python 3.12, wheel built as CI builds it (`extension-module,backend-azure,test-hooks`) with `pytest`,
+  `pytest-asyncio` and `numpy`: the whole `python/tests` suite (1328 passed, 0 failed, 97 skipped for optional
+  packages and live services) and CI's op-log and exit tests in `tests/` (31 passed).
+- Test hygiene: `tests/test_data-gen.rs` and `python/tests/test_data_gen_methods.py` write to private temporary
+  directories instead of fixed `/tmp` paths (which fail with "Permission denied" when another user created them).
 
 ## Version 0.10.1 — Bug fixes: op-log restart after `finalize_op_log()` (#294); caller-buffer GET (`get_into`) and typed HEAD (`head`) for `file://` and `direct://` (#295, #267); fork safety (#297); exit abort with daemon threads, Python < 3.13.8 (#298); sync wrappers inside a tokio `LocalSet` (#300); exit crash with async calls on CPython 3.14 (#302); requests stalled on a blocked runtime's pooled connection (#303); exit abort when an async call starts during shutdown, Python < 3.13.8 (#304)
 

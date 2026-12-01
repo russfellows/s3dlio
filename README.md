@@ -1,8 +1,8 @@
 # s3dlio - Universal Storage I/O Library
 
 [![CI](https://github.com/russfellows/s3dlio/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/russfellows/s3dlio/actions/workflows/ci.yml)
-[![Rust Tests](https://img.shields.io/badge/rust%20tests-2030-brightgreen)](docs/Changelog.md)
-[![Version](https://img.shields.io/badge/version-0.10.1-blue)](https://github.com/russfellows/s3dlio/releases)
+[![Rust Tests](https://img.shields.io/badge/rust%20tests-2041-brightgreen)](docs/Changelog.md)
+[![Version](https://img.shields.io/badge/version-0.10.2-blue)](https://github.com/russfellows/s3dlio/releases)
 [![PyPI](https://img.shields.io/pypi/v/s3dlio)](https://pypi.org/project/s3dlio/)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
 [![Rust](https://img.shields.io/badge/rust-1.94.1%2B-orange)](https://www.rust-lang.org)
@@ -14,6 +14,7 @@ Full-backend builds support the stable Azure Blob Storage Rust SDK 1.x API (1.1)
 
 ## Recent Releases
 
+- **v0.10.2** — Bug fixes: every `direct://` byte goes through O_DIRECT (small objects and stream tails), a failed multipart upload is aborted before the error returns, correct `compressed_bytes` on every backend (#296, #309, #225, #299)
 - **v0.10.1** — Bug fixes: fork safety, Python exit crashes/aborts, stalled pooled connections, `LocalSet` sync wrappers, op-log restart, `get_into`/`head` for `file://` and `direct://` (#294, #295, #267, #276, #297, #298, #300, #302, #303, #304) — [PR #308](https://github.com/russfellows/s3dlio/pull/308)
 - **v0.10.0** — Caller-buffer GET, typed HEAD; zero copy everywhere; official GCS only — [PR #293](https://github.com/russfellows/s3dlio/pull/293)
 - **v0.9.128** — Zero-copy writes, opt-in `.env`, Azure credentials — [PR #262](https://github.com/russfellows/s3dlio/pull/262)
