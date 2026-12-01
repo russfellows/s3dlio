@@ -33,6 +33,16 @@ fixed 100 ms sleep that blocked a runtime worker, before they had reached the po
 node and waits until both PUTs are really queued. To make that observable `BounceStats` has a new field `waiting`: the
 number of requests queued for bounce buffers right now.
 
+### Fixed — `compressed_bytes` is the number of compressed bytes stored (#225)
+
+The S3, Azure and GCS buffered writers reported the UNCOMPRESSED size, the `direct://` writer reported only the
+compressed bytes of its last block, and the `file://` writer reported 0 until it had been consumed by `finalize()`. All
+of them (and the Python `PyObjectWriter.finalize()` / `compressed_bytes()`) now report what is stored. The final size is
+only known once the compressor's frame is closed, so `ObjectWriter` has a new provided method `finish_compression()`
+(a no-op for writers that do not compress; `finalize()` calls it itself): call it before reading `compressed_bytes()`
+when you need the final number and `finalize()` would consume the writer first. Writing after `finish_compression()` is
+an error. The Python `finalize()` returns `(bytes_written, compressed_bytes)` with the true compressed size.
+
 ## Version 0.10.1 — Bug fixes: op-log restart after `finalize_op_log()` (#294); caller-buffer GET (`get_into`) and typed HEAD (`head`) for `file://` and `direct://` (#295, #267); fork safety (#297); exit abort with daemon threads, Python < 3.13.8 (#298); sync wrappers inside a tokio `LocalSet` (#300); exit crash with async calls on CPython 3.14 (#302); requests stalled on a blocked runtime's pooled connection (#303); exit abort when an async call starts during shutdown, Python < 3.13.8 (#304)
 
 ### Fixed — Op-log can be restarted after `finalize_op_log()` (#294)

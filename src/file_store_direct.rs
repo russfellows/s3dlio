@@ -829,7 +829,12 @@ pub struct DirectIOWriter {
     hasher: Crc32c,
     compression: CompressionConfig,
     compressor: Option<zstd::Encoder<'static, Vec<u8>>>,
+    /// Compressed bytes produced so far (all of them once the frame is closed): what is stored.
     compressed_bytes: u64,
+    /// The end of the zstd frame, produced by `finish_compression` and written by `finalize`.
+    frame_tail: Vec<u8>,
+    /// `finish_compression` has closed the frame: no more data may be written.
+    frame_closed: bool,
 }
 
 impl DirectIOWriter {
@@ -902,6 +907,8 @@ impl DirectIOWriter {
             compression,
             compressor,
             compressed_bytes: 0,
+            frame_tail: Vec::new(),
+            frame_closed: false,
         })
     }
 
@@ -1040,6 +1047,9 @@ impl ObjectWriter for DirectIOWriter {
         if self.file.is_none() && self.direct.is_none() {
             bail!("Writer has been finalized or cancelled");
         }
+        if self.frame_closed {
+            bail!("the compression frame is closed (finish_compression was called)");
+        }
 
         // Update checksum for all written data
         self.hasher.update(chunk);
@@ -1051,6 +1061,7 @@ impl ObjectWriter for DirectIOWriter {
         let data: &[u8] = if let Some(compressor) = self.compressor.as_mut() {
             compressor.write_all(chunk)?;
             compressed = std::mem::take(compressor.get_mut());
+            self.compressed_bytes += compressed.len() as u64;
             &compressed
         } else {
             chunk
@@ -1080,23 +1091,19 @@ impl ObjectWriter for DirectIOWriter {
             return Ok(());
         }
 
-        // Finalize compression if enabled
-        if let Some(compressor) = self.compressor.take() {
-            let compressed_data = compressor.finish()?;
-            self.compressed_bytes = compressed_data.len() as u64;
-            if !compressed_data.is_empty() {
-                if self.direct.is_some() {
-                    self.stage_direct(&compressed_data)?;
-                } else if let Some(file) = self.file.as_ref().map(Arc::clone) {
-                    // The compressed tail is an owned Vec: moved into the blocking task.
-                    tokio::task::spawn_blocking(move || {
-                        crate::file_store::write_all_std(&file, &compressed_data)
-                    })
-                    .await??;
-                }
+        // Close the compression frame (if not closed already) and write what it still holds.
+        self.finish_compression()?;
+        let frame_tail = std::mem::take(&mut self.frame_tail);
+        if !frame_tail.is_empty() {
+            if self.direct.is_some() {
+                self.stage_direct(&frame_tail)?;
+            } else if let Some(file) = self.file.as_ref().map(Arc::clone) {
+                // The compressed tail is an owned Vec: moved into the blocking task.
+                tokio::task::spawn_blocking(move || {
+                    crate::file_store::write_all_std(&file, &frame_tail)
+                })
+                .await??;
             }
-        } else {
-            self.compressed_bytes = self.bytes_written;
         }
 
         if self.direct.is_some() {
@@ -1155,6 +1162,27 @@ impl ObjectWriter for DirectIOWriter {
         Some(format!("crc32c:{:08x}", self.hasher.clone().finalize()))
     }
 
+    /// The bytes stored: the compressed bytes produced so far (all of them after
+    /// `finish_compression`/`finalize`), or the plain bytes when compression is off (#225; it
+    /// used to be the final frame tail only).
+    fn compressed_bytes(&self) -> u64 {
+        if self.compression.is_enabled() {
+            self.compressed_bytes
+        } else {
+            self.bytes_written
+        }
+    }
+
+    fn finish_compression(&mut self) -> Result<()> {
+        if let Some(compressor) = self.compressor.take() {
+            let tail = compressor.finish()?;
+            self.compressed_bytes += tail.len() as u64;
+            self.frame_tail = tail;
+            self.frame_closed = true;
+        }
+        Ok(())
+    }
+
     fn compression(&self) -> CompressionConfig {
         self.compression
     }
@@ -1163,13 +1191,7 @@ impl ObjectWriter for DirectIOWriter {
         if self.bytes_written == 0 || !self.compression.is_enabled() {
             1.0
         } else {
-            // Use the staged size if not finalized yet, otherwise use compressed_bytes
-            let current_compressed_size = if self.finalized {
-                self.compressed_bytes
-            } else {
-                self.staged as u64
-            };
-            current_compressed_size as f64 / self.bytes_written as f64
+            self.compressed_bytes as f64 / self.bytes_written as f64
         }
     }
 

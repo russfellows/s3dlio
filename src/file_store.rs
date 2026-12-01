@@ -198,6 +198,8 @@ pub struct FileSystemWriter {
     hasher: Crc32c,
     compression: CompressionConfig,
     compressor: Option<zstd::Encoder<'static, Vec<u8>>>,
+    /// The closed zstd frame, kept until `finalize` writes it (see `finish_compression`).
+    sealed_frame: Option<Vec<u8>>,
     /// The blocking write of an owned chunk that has been submitted and not yet seen to finish.
     ///
     /// It lives HERE, not in the `write_owned_bytes` future: a caller may drop that future, and
@@ -249,6 +251,7 @@ impl FileSystemWriter {
             hasher: Crc32c::new(),
             compression,
             compressor,
+            sealed_frame: None,
             pending_write: None,
             #[cfg(test)]
             write_gate: None,
@@ -283,6 +286,9 @@ impl ObjectWriter for FileSystemWriter {
         );
         if self.finalized {
             bail!("Cannot write to finalized writer");
+        }
+        if self.sealed_frame.is_some() {
+            bail!("the compression frame is closed (finish_compression was called)");
         }
         // An earlier owned write (possibly abandoned by its caller) must finish first, in order.
         self.drain_pending().await?;
@@ -321,6 +327,9 @@ impl ObjectWriter for FileSystemWriter {
         if self.finalized {
             bail!("Cannot write to finalized writer");
         }
+        if self.sealed_frame.is_some() {
+            bail!("the compression frame is closed (finish_compression was called)");
+        }
         // The previous owned write, if any, finishes (and reports its error) first; this must
         // come before the counters and the checksum change, so a dropped wait changes nothing.
         self.drain_pending().await?;
@@ -358,18 +367,12 @@ impl ObjectWriter for FileSystemWriter {
 
         if let Some(file) = self.file.take() {
             // Finalize compression if enabled
-            let final_compressed = match self.compressor.take() {
-                Some(compressor) => {
-                    debug!(
-                        "FileSystemWriter::finalize: finalizing compression, path: {}",
-                        self.path.display()
-                    );
-                    let out = compressor.finish()?;
-                    self.compressed_bytes = out.len() as u64; // Update with actual compressed size
-                    Some(out)
-                }
-                None => None,
-            };
+            debug!(
+                "FileSystemWriter::finalize: finalizing compression, path: {}",
+                self.path.display()
+            );
+            self.finish_compression()?;
+            let final_compressed = self.sealed_frame.take();
 
             // The compressed tail is an owned Vec: moved into the blocking task, not copied.
             tokio::task::spawn_blocking(move || -> std::io::Result<()> {
@@ -395,6 +398,18 @@ impl ObjectWriter for FileSystemWriter {
 
     fn compressed_bytes(&self) -> u64 {
         self.compressed_bytes
+    }
+
+    /// Close the zstd frame. The encoder holds the whole compressed stream until now (nothing is
+    /// written to the file before `finalize`), so this is the one point where its size is known:
+    /// 0 until then, exact afterwards.
+    fn finish_compression(&mut self) -> Result<()> {
+        if let Some(compressor) = self.compressor.take() {
+            let out = compressor.finish()?;
+            self.compressed_bytes = out.len() as u64;
+            self.sealed_frame = Some(out);
+        }
+        Ok(())
     }
 
     fn compression(&self) -> CompressionConfig {

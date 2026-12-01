@@ -1126,10 +1126,23 @@ pub trait ObjectWriter: Send + Sync {
     /// Get the total number of uncompressed bytes written so far.
     fn bytes_written(&self) -> u64;
 
-    /// Get the total number of compressed bytes (if compression is enabled).
+    /// Get the number of bytes that are (or will be) stored after compression.
     /// Returns the same as bytes_written() if compression is disabled.
+    ///
+    /// While the stream is open this is what the compressor has produced so far; the zstd
+    /// frame's last block and epilogue only exist once the frame is closed, so the FINAL size is
+    /// known after [`ObjectWriter::finish_compression`] (which `finalize` also performs). A caller
+    /// that wants the final number and has to read it before `finalize` consumes the writer (the
+    /// Python `finalize()`) calls `finish_compression()` first.
     fn compressed_bytes(&self) -> u64 {
         self.bytes_written() // Default: no compression
+    }
+
+    /// Close the compression frame so [`ObjectWriter::compressed_bytes`] is final. The produced
+    /// bytes are kept and stored by `finalize`; no more data may be written afterwards. Safe to
+    /// call more than once, and a no-op for a writer that does not compress (the default).
+    fn finish_compression(&mut self) -> Result<()> {
+        Ok(())
     }
 
     /// Get the computed checksum for the uncompressed data written so far.
@@ -2429,6 +2442,9 @@ impl ObjectWriter for S3BufferedWriter {
         if self.finalized {
             bail!("Cannot write to finalized writer");
         }
+        if self.compression.is_enabled() && self.compressor.is_none() {
+            bail!("the compression frame is closed (finish_compression was called)");
+        }
 
         self.hasher.update(chunk);
         self.bytes_written += chunk.len() as u64;
@@ -2457,6 +2473,9 @@ impl ObjectWriter for S3BufferedWriter {
         }
         if self.finalized {
             bail!("Cannot write to finalized writer");
+        }
+        if self.compression.is_enabled() && self.compressor.is_none() {
+            bail!("the compression frame is closed (finish_compression was called)");
         }
         self.hasher.update(&data);
         self.bytes_written += data.len() as u64;
@@ -2491,6 +2510,16 @@ impl ObjectWriter for S3BufferedWriter {
 
         // Use S3 multipart upload for the buffered data
         s3_put_object_multipart_uri_async(&final_uri, payload, None).await
+    }
+
+    fn compressed_bytes(&self) -> u64 {
+        // Everything stored: the compressed bytes produced so far (all of them after
+        // `finish_compression`), or the plain bytes when compression is off (issue #225).
+        self.buffer.len() as u64
+    }
+
+    fn finish_compression(&mut self) -> Result<()> {
+        self.seal_compression()
     }
 
     fn bytes_written(&self) -> u64 {
@@ -3649,6 +3678,9 @@ impl ObjectWriter for AzureBufferedWriter {
         if self.finalized {
             bail!("Cannot write to finalized writer");
         }
+        if self.compression.is_enabled() && self.compressor.is_none() {
+            bail!("the compression frame is closed (finish_compression was called)");
+        }
 
         self.hasher.update(chunk);
         self.bytes_written += chunk.len() as u64;
@@ -3678,6 +3710,9 @@ impl ObjectWriter for AzureBufferedWriter {
         if self.finalized {
             bail!("Cannot write to finalized writer");
         }
+        if self.compression.is_enabled() && self.compressor.is_none() {
+            bail!("the compression frame is closed (finish_compression was called)");
+        }
         self.hasher.update(&data);
         self.bytes_written += data.len() as u64;
         adopt_owned_chunk(&mut self.buffer, data);
@@ -3700,6 +3735,16 @@ impl ObjectWriter for AzureBufferedWriter {
         // `Bytes::from(Vec)` takes ownership of the allocation: no copy. (This was
         // `self.buffer.clone()`, a full duplicate of the object.)
         cli.put(&final_key, payload, true).await
+    }
+
+    fn compressed_bytes(&self) -> u64 {
+        // Everything stored: the compressed bytes produced so far (all of them after
+        // `finish_compression`), or the plain bytes when compression is off (issue #225).
+        self.buffer.len() as u64
+    }
+
+    fn finish_compression(&mut self) -> Result<()> {
+        self.seal_compression()
     }
 
     fn bytes_written(&self) -> u64 {
@@ -4481,6 +4526,9 @@ impl ObjectWriter for GcsBufferedWriter {
         if self.finalized {
             bail!("Cannot write to finalized writer");
         }
+        if self.compression.is_enabled() && self.compressor.is_none() {
+            bail!("the compression frame is closed (finish_compression was called)");
+        }
 
         self.hasher.update(chunk);
         self.bytes_written += chunk.len() as u64;
@@ -4510,6 +4558,9 @@ impl ObjectWriter for GcsBufferedWriter {
         if self.finalized {
             bail!("Cannot write to finalized writer");
         }
+        if self.compression.is_enabled() && self.compressor.is_none() {
+            bail!("the compression frame is closed (finish_compression was called)");
+        }
         self.hasher.update(&data);
         self.bytes_written += data.len() as u64;
         adopt_owned_chunk(&mut self.buffer, data);
@@ -4537,6 +4588,16 @@ impl ObjectWriter for GcsBufferedWriter {
         // copying — zero-cost. `std::mem::take` moves the buffer out so
         // the encoder can be dropped too.
         client.put_object(&bucket, &object, payload).await
+    }
+
+    fn compressed_bytes(&self) -> u64 {
+        // Everything stored: the compressed bytes produced so far (all of them after
+        // `finish_compression`), or the plain bytes when compression is off (issue #225).
+        self.buffer.len() as u64
+    }
+
+    fn finish_compression(&mut self) -> Result<()> {
+        self.seal_compression()
     }
 
     fn bytes_written(&self) -> u64 {
@@ -6612,6 +6673,8 @@ mod compressed_writer_seal_tests_218 {
                     w.seal_compression().expect("seal");
                     assert_complete_frame_of(&w.buffer, &data);
                     assert_eq!(w.compressed_bytes, w.buffer.len() as u64, "{len}");
+                    // The trait accessor reports the stored size, not the plain size (#225).
+                    assert_eq!(ObjectWriter::compressed_bytes(&w), w.buffer.len() as u64);
                 }
             }
         };
