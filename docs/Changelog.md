@@ -40,6 +40,15 @@ fixed 100 ms sleep that blocked a runtime worker, before they had reached the po
 node and waits until both PUTs are really queued. To make that observable `BounceStats` has a new field `waiting`: the
 number of requests queued for bounce buffers right now.
 
+### Fixed — a failed `put_multipart` returns only after its upload was aborted
+
+When a part of `ObjectStore::put_multipart` (or a buffered S3 writer's `finalize`) failed, the error came back while the
+`AbortMultipartUpload` was still only spawned in the background (0.10.1 made the sink's `Drop` stop waiting, #303). A
+caller that checked the bucket right away could still see the upload, and a process that exited at once could leave it
+on the server. The failure path now aborts explicitly and returns the original error after the Abort was attempted (a
+failed Abort is logged, as before). Found because `test_issue208_per_endpoint_client` failed 15 to 19 runs in 20 on a
+96-core host; 0 in 20 with the fix.
+
 ### Fixed — `compressed_bytes` is the number of compressed bytes stored (#225)
 
 The S3, Azure and GCS buffered writers reported the UNCOMPRESSED size, the `direct://` writer reported only the
