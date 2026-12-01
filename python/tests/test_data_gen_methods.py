@@ -4,17 +4,28 @@ Test script to verify data generation methods in s3dlio Python API.
 Tests: default (random), explicit random, and explicit prand methods.
 """
 
-import s3dlio
-import time
 import os
 import shutil
+import tempfile
+import time
 from pathlib import Path
 
+import pytest
+import s3dlio
+
 # Test configuration
-TEST_DIR = "/tmp/s3dlio_test_data_gen"
+# A private directory per run: a fixed /tmp path collides between users (and between parallel
+# runs) on a shared machine ("Permission denied" when another user created it first).
+TEST_DIR = tempfile.mkdtemp(prefix="s3dlio_test_data_gen_")
 NUM_OBJECTS = 10
 OBJECT_SIZE = 1024 * 1024  # 1 MB
 MAX_IN_FLIGHT = 4
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _remove_test_dir_after_module():
+    yield
+    shutil.rmtree(TEST_DIR, ignore_errors=True)
 
 
 def setup_test_dir():
