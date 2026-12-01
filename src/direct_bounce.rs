@@ -223,6 +223,8 @@ struct Counters {
     peak_fallback_bytes: AtomicU64,
     /// Waits abandoned because the request was cancelled.
     cancelled_waits: AtomicU64,
+    /// Requests queued for buffers right now (all nodes).
+    waiting: AtomicU64,
     /// Implicit per-call bounce allocations (pool unavailable / alignment mismatch), by direction.
     implicit_fallbacks: [AtomicU64; 2],
     implicit_fallback_bytes: AtomicU64,
@@ -242,6 +244,7 @@ static COUNTERS: Counters = Counters {
     fallback_live_bytes: AtomicU64::new(0),
     peak_fallback_bytes: AtomicU64::new(0),
     cancelled_waits: AtomicU64::new(0),
+    waiting: AtomicU64::new(0),
     implicit_fallbacks: [AtomicU64::new(0), AtomicU64::new(0)],
     implicit_fallback_bytes: AtomicU64::new(0),
     pool_unavailable: AtomicU64::new(0),
@@ -283,6 +286,9 @@ pub struct BounceStats {
     pub peak_fallback_bytes: u64,
     /// Waits for a buffer abandoned because the request was cancelled.
     pub cancelled_waits: u64,
+    /// Requests queued for buffers right now, across all nodes: the live queue depth (a request
+    /// counts from the moment it joins a pool's FIFO until it is served or abandons the wait).
+    pub waiting: u64,
     /// IMPLICIT private bounce allocations made because the pool could not serve the request
     /// (availability first), per direction `[put, get]`, cumulative. They are outside the pooled
     /// cap, are not in `fallback_live_bytes`, and are not the opt-in `fallback` policy.
@@ -313,6 +319,7 @@ pub fn bounce_stats() -> BounceStats {
         fallback_live_bytes: COUNTERS.fallback_live_bytes.load(Ordering::Relaxed),
         peak_fallback_bytes: COUNTERS.peak_fallback_bytes.load(Ordering::Relaxed),
         cancelled_waits: COUNTERS.cancelled_waits.load(Ordering::Relaxed),
+        waiting: COUNTERS.waiting.load(Ordering::Relaxed),
         implicit_fallbacks: l(&COUNTERS.implicit_fallbacks),
         implicit_fallback_bytes: COUNTERS.implicit_fallback_bytes.load(Ordering::Relaxed),
         pool_unavailable: COUNTERS.pool_unavailable.load(Ordering::Relaxed),
@@ -782,10 +789,12 @@ impl NodePool {
             let ticket = st.next_ticket;
             st.next_ticket += 1;
             st.waiters.push_back((ticket, need));
+            COUNTERS.waiting.fetch_add(1, Ordering::AcqRel);
             waited = true;
             loop {
                 if cancel.load(Ordering::Acquire) {
                     st.waiters.retain(|(t, _)| *t != ticket);
+                    COUNTERS.waiting.fetch_sub(1, Ordering::AcqRel);
                     drop(st);
                     self.cv.notify_all(); // the next waiter may now be at the head
                     COUNTERS.cancelled_waits.fetch_add(1, Ordering::Relaxed);
@@ -801,6 +810,7 @@ impl NodePool {
                     .0;
             }
             st.waiters.pop_front();
+            COUNTERS.waiting.fetch_sub(1, Ordering::AcqRel);
         }
         let mut idx = [0usize; 2];
         for slot in idx.iter_mut().take(need) {

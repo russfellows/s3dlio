@@ -25,6 +25,14 @@ therefore measured memory, not the device. Now every byte uses O_DIRECT:
 - A filesystem that refuses O_DIRECT (EINVAL / EOPNOTSUPP) still falls back to buffered I/O, counted in
   `direct_io_counters()` (`put_fallbacks`, `get_fallbacks`), for the small paths too.
 
+### Fixed — `test_direct_put_cancel_intact` failed intermittently (#299)
+
+The test, not the pool, was at fault, in two ways: on a multi-NUMA-node machine a PUT that landed on the other
+node's CPUs leased that node's free buffer pair instead of waiting, and the test aborted its "waiting" PUTs after a
+fixed 100 ms sleep that blocked a runtime worker, before they had reached the pool. The test now pins itself to one
+node and waits until both PUTs are really queued. To make that observable `BounceStats` has a new field `waiting`: the
+number of requests queued for bounce buffers right now.
+
 ## Version 0.10.1 — Bug fixes: op-log restart after `finalize_op_log()` (#294); caller-buffer GET (`get_into`) and typed HEAD (`head`) for `file://` and `direct://` (#295, #267); fork safety (#297); exit abort with daemon threads, Python < 3.13.8 (#298); sync wrappers inside a tokio `LocalSet` (#300); exit crash with async calls on CPython 3.14 (#302); requests stalled on a blocked runtime's pooled connection (#303); exit abort when an async call starts during shutdown, Python < 3.13.8 (#304)
 
 ### Fixed — Op-log can be restarted after `finalize_op_log()` (#294)
