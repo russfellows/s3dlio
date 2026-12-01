@@ -104,8 +104,10 @@ async fn a_chunk_of_several_bounce_buffers_is_copied_to_the_right_place() {
             );
             let used = (after.leases[1] - before.leases[1])
                 + (after.implicit_fallbacks[1] - before.implicit_fallbacks[1])
-                + (after.fallbacks[1] - before.fallbacks[1]);
-            assert!(used >= 1, "len {len} off {off}: the bounce pool was used");
+                + (after.fallbacks[1] - before.fallbacks[1])
+                // the sub-block tail of an aligned destination is a small private transfer (#296)
+                + (after.small_private[1] - before.small_private[1]);
+            assert!(used >= 1, "len {len} off {off}: no bounce buffer was used");
         }
     }
 }

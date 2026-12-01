@@ -61,12 +61,13 @@ fn snap() -> Snap {
     }
 }
 
-/// Bounce pool use for GETs between two snapshots: pooled leases plus private (implicit or
-/// busy-fallback) bounce buffers.
+/// Bounce use for GETs between two snapshots: pooled leases plus private (implicit, busy-fallback
+/// or small-transfer) bounce buffers. A sub-block tail is a small transfer (#296).
 fn bounce_uses(a: &Snap, b: &Snap) -> u64 {
     (b.pool.leases[1] - a.pool.leases[1])
         + (b.pool.implicit_fallbacks[1] - a.pool.implicit_fallbacks[1])
         + (b.pool.fallbacks[1] - a.pool.fallbacks[1])
+        + (b.pool.small_private[1] - a.pool.small_private[1])
 }
 
 /// Read `data.len()` bytes of `uri` into `backing[start..]` and check content, the canary

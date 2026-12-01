@@ -43,13 +43,18 @@ pub struct FileSystemConfig {
     pub direct_io: bool,
     /// Buffer alignment for O_DIRECT (typically system page size)
     pub alignment: usize,
-    /// Opt-out threshold: with `direct_io` set, a non-empty object SMALLER than this many bytes is
-    /// read and written with ordinary buffered I/O instead of O_DIRECT (through the page cache).
+    /// Opt-out threshold for the WHOLE-OBJECT operations (`put`, `get`, `get_into`): with
+    /// `direct_io` set, a non-empty object SMALLER than this many bytes is read and written with
+    /// ordinary buffered I/O instead of O_DIRECT (through the page cache). It does not apply to
+    /// the streaming writer (`DirectIOWriter`), which always writes every byte, including its
+    /// unaligned tail, with O_DIRECT (and has no buffered fallback when the filesystem refuses
+    /// O_DIRECT: the write fails, as before).
     ///
     /// **Default 0: every byte of a `direct://` object goes through O_DIRECT, however small.**
     /// A sub-block object is written zero-padded to one alignment unit from an aligned bounce
-    /// buffer and then truncated back to its exact size; it is read with one O_DIRECT read of the
-    /// rounded-up size (issue #296). Before 0.10.2 this field defaulted to the page size (or
+    /// buffer and then truncated back to its exact size (made durable by an fsync after the
+    /// truncate when `sync_writes` is set); it is read with one O_DIRECT read of the rounded-up
+    /// size (issue #296). Before 0.10.2 this field defaulted to the page size (or
     /// 64 KiB) and silently sent small objects through the page cache; set it to a non-zero
     /// value only to get that behaviour back on purpose. An empty object never needs a data
     /// transfer, so it is created with an ordinary write whatever this value is.
@@ -438,6 +443,7 @@ pub(crate) fn write_all_direct(
     open: &(dyn Fn() -> std::io::Result<std::fs::File> + Sync),
     data: &[u8],
     alignment: usize,
+    sync_after_truncate: bool,
     cancel: &std::sync::atomic::AtomicBool,
 ) -> Result<()> {
     write_all_direct_with(
@@ -446,6 +452,7 @@ pub(crate) fn write_all_direct(
         alignment,
         crate::direct_bounce::config().put,
         &AlignedBuf::new,
+        sync_after_truncate,
         cancel,
     )
 }
@@ -460,9 +467,12 @@ fn write_all_direct_with(
     alignment: usize,
     strategy: crate::direct_bounce::PutStrategy,
     alloc: AllocFn<'_>,
+    sync_after_truncate: bool,
     cancel: &std::sync::atomic::AtomicBool,
 ) -> Result<()> {
-    use crate::direct_bounce::{pooled_put, PutChunk, PutStrategy};
+    use crate::direct_bounce::{
+        note_small_private, pooled_put, PutChunk, PutStrategy, SMALL_PRIVATE_BOUNCE_BYTES,
+    };
     use std::sync::OnceLock;
 
     let alignment = alignment.max(1);
@@ -509,10 +519,19 @@ fn write_all_direct_with(
     };
 
     // A page-aligned source only bounces its padded tail block (one page): that never leases
-    // pool buffers, it would only make aligned PUTs queue behind unaligned ones.
+    // pool buffers, it would only make aligned PUTs queue behind unaligned ones. Likewise a whole
+    // object whose padded size fits one small buffer (issue #296): it gets its own per-call
+    // buffer, so small-file creates neither wait for a pool pair nor queue behind bulk PUTs, and
+    // the target is opened at once (there is no wait a cancelled request could abandon, so the
+    // "a cancelled waiter never truncates the old object" rule of the pooled path holds
+    // trivially).
+    let small = direct_steps.is_empty()
+        && !chunks.is_empty()
+        && chunks.iter().map(|c| c.io_len).sum::<usize>() <= SMALL_PRIVATE_BOUNCE_BYTES;
     let pooled = matches!(strategy, PutStrategy::Pooled)
         && direct_steps.is_empty()
         && !chunks.is_empty()
+        && !small
         && pooled_put(
             &chunks,
             data,
@@ -530,7 +549,11 @@ fn write_all_direct_with(
             // Implicit (counted) only when this PUT wanted the pool and could not get it; the
             // benchmark's `PerCall` strategy and the one-page tail of an aligned source are by
             // design outside the pool.
-            let implicit = matches!(strategy, PutStrategy::Pooled) && direct_steps.is_empty();
+            let implicit =
+                matches!(strategy, PutStrategy::Pooled) && direct_steps.is_empty() && !small;
+            if small && matches!(strategy, PutStrategy::Pooled) {
+                note_small_private(crate::direct_bounce::Direction::Put);
+            }
             per_call_bounce_put(file()?, data, first.offset, alignment, cap, alloc, implicit)?;
         }
     }
@@ -538,6 +561,12 @@ fn write_all_direct_with(
     // Remove the zero padding of the last block (none when the length is aligned).
     if !data.len().is_multiple_of(alignment) {
         file()?.set_len(data.len() as u64)?;
+        // O_SYNC covers write(), not ftruncate: make the truncate durable too, so a crash never
+        // leaves the one-block zero-padded object of a PUT that had returned (the streaming
+        // writer does the same, with its one fsync after the truncate).
+        if sync_after_truncate {
+            sync_file(file()?)?;
+        }
     }
     Ok(())
 }
@@ -663,17 +692,24 @@ pub(crate) unsafe fn read_direct_into(
     let alignment = alignment.max(1);
     let dest = SendPtr(dest);
     let read_at = |buf, want, off| pread_raw(file, buf, want, base + off);
-    if pooled_get_with(len, alignment, dest, cancel, &read_at, copied)? {
+    // A small read (a sub-block file, or the sub-alignment tail of a large one) never touches
+    // the pool: its own block buffer, no queueing behind bulk transfers (issue #296).
+    let small = round_up(len, alignment) <= crate::direct_bounce::SMALL_PRIVATE_BOUNCE_BYTES;
+    if !small && pooled_get_with(len, alignment, dest, cancel, &read_at, copied)? {
         return Ok(());
     }
-    // The pool could not serve the read: one private bounce buffer (implicit, counted, outside
-    // the pooled cap).
+    // One private bounce buffer: counted as a small transfer, or (the pool could not serve the
+    // read) as an implicit one, outside the pooled cap.
     let size = crate::direct_bounce::config()
         .buffer_size
         .min(round_up(len, alignment));
     let buf = AlignedBuf::new(size, alignment)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::OutOfMemory, e))?;
-    crate::direct_bounce::note_implicit_bounce(crate::direct_bounce::Direction::Get, size);
+    if small {
+        crate::direct_bounce::note_small_private(crate::direct_bounce::Direction::Get);
+    } else {
+        crate::direct_bounce::note_implicit_bounce(crate::direct_bounce::Direction::Get, size);
+    }
     let ptr = [SendPtr(buf.as_ptr() as *mut u8)];
     crate::direct_bounce::pingpong_get_with(
         len,
@@ -733,7 +769,9 @@ fn read_all_direct_with(
     let read_at = |b, len, off| pread_raw(file, b, len, off);
 
     // SAFETY: `dest` is valid for `capacity >= file_size` bytes and exclusively ours.
+    // (A small object reads straight into its own buffer even in pooled mode: no pool lease.)
     let pooled = matches!(strategy, GetStrategy::Pooled)
+        && capacity > crate::direct_bounce::SMALL_PRIVATE_BOUNCE_BYTES
         && unsafe { pooled_get(file_size, alignment, dest, cancel, &read_at)? };
     if !pooled {
         let max_io = round_down(MAX_SINGLE_IO_BYTES, alignment).max(alignment);
@@ -1561,7 +1599,7 @@ impl ConfigurableFileSystemObjectStore {
                 // One write for the whole aligned body when `data` is aligned, otherwise
                 // bounce-buffer-sized writes (issue #244); never one 4 KiB block per call. The
                 // object is only created/truncated once a transfer can start.
-                write_all_direct(&open, data.as_ref(), alignment, &cancel)?;
+                write_all_direct(&open, data.as_ref(), alignment, sync_writes, &cancel)?;
                 DIRECT_PUTS.fetch_add(1, Ordering::Relaxed);
                 Ok(())
             })
@@ -2797,6 +2835,7 @@ mod implicit_bounce_accounting_tests {
             alignment,
             PutStrategy::Pooled,
             &AlignedBuf::new,
+            false,
             &cancel,
         )
         .expect("the PUT must succeed without the pool (availability first)");
@@ -3164,6 +3203,43 @@ mod direct_io_chunking_tests {
                 .expect("this filesystem must support O_DIRECT (not tmpfs)")
         }
 
+        /// #296: with `sync_writes` the whole-buffer PUT makes the TRUNCATE durable too (O_SYNC
+        /// covers `write`, not `ftruncate`): exactly one fsync, and only when a truncate happened
+        /// (an unaligned length); none without `sync_writes`.
+        #[test]
+        fn a_synced_put_fsyncs_after_the_truncate_only_when_it_truncated() {
+            let Some(d) = dir() else { return };
+            for (len, strategy) in [
+                (1usize, PutStrategy::Pooled),
+                (3901, PutStrategy::Pooled),
+                (4096, PutStrategy::Pooled),
+                (MIB + 3, PutStrategy::Pooled),
+                (3901, PER_CALL_64MIB),
+            ] {
+                for sync in [false, true] {
+                    let path = d.path().join("s.bin");
+                    let raw = pattern(len);
+                    let file = open_direct_write(&path);
+                    let before = SYNC_CALLS.with(|c| c.get());
+                    write_all_direct_with(
+                        &|| file.try_clone(),
+                        &raw,
+                        A,
+                        strategy,
+                        &AlignedBuf::new,
+                        sync,
+                        &NEVER_CANCELLED,
+                    )
+                    .unwrap();
+                    let syncs = SYNC_CALLS.with(|c| c.get()) - before;
+                    let expected = u64::from(sync && len % A != 0);
+                    assert_eq!(syncs, expected, "len {len} sync {sync}");
+                    drop(file);
+                    assert_eq!(std::fs::read(&path).unwrap(), raw);
+                }
+            }
+        }
+
         const SIZES: [usize; 8] = [0, 1, 4095, 4096, 4097, MIB + 3, 33 * MIB, 64 * MIB + 5];
 
         fn check(len: usize, aligned_src: bool, strategy: PutStrategy) {
@@ -3190,6 +3266,7 @@ mod direct_io_chunking_tests {
                 A,
                 strategy,
                 &AlignedBuf::new,
+                false,
                 &NEVER_CANCELLED,
             )
             .expect("O_DIRECT write");
@@ -3351,6 +3428,7 @@ mod direct_io_chunking_tests {
                 A,
                 PER_CALL_64MIB,
                 &limited,
+                false,
                 &NEVER_CANCELLED,
             )
             .expect("smaller bounce");
@@ -3367,6 +3445,7 @@ mod direct_io_chunking_tests {
                 A,
                 PER_CALL_64MIB,
                 &never,
+                false,
                 &NEVER_CANCELLED
             )
             .is_err());

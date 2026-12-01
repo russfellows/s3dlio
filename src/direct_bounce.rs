@@ -36,8 +36,12 @@
 //!   neither direction can starve the other; `fallback` instead gives the request a private
 //!   buffer of one bounce size (serial copy-then-I/O, no pipelining; extra memory is one buffer
 //!   per concurrent request beyond the pool, counted in [`BounceStats::fallback_live_bytes`]).
-//! * **Small objects** lease ONE buffer (not a pair) of the same pool; a transfer of more than
-//!   one buffer leases two atomically.
+//! * **Small transfers never touch the pool** (issue #296): one whose padded size is at most
+//!   [`SMALL_PRIVATE_BOUNCE_BYTES`] (64 KiB) uses its own per-call aligned buffer. Small-file
+//!   create and read rates (mdtest-style workloads) are then not capped by the number of pool
+//!   pairs and never queue behind bulk transfers; the buffer is tiny and lives only for the
+//!   call. They are counted in [`BounceStats::small_private`]. Above that size a transfer of up
+//!   to one buffer leases ONE buffer (not a pair); more than one buffer leases two atomically.
 //! * **Availability first when the pool cannot serve a request.** If a node's pool cannot be
 //!   created (out of memory; retried every 30 s) or cannot satisfy the requested alignment, the
 //!   transfer is NOT failed: it takes a private per-call bounce buffer of up to one bounce size.
@@ -223,6 +227,8 @@ struct Counters {
     peak_fallback_bytes: AtomicU64,
     /// Waits abandoned because the request was cancelled.
     cancelled_waits: AtomicU64,
+    /// Small transfers served from a private block buffer instead of the pool, by direction.
+    small_private: [AtomicU64; 2],
     /// Requests queued for buffers right now (all nodes).
     waiting: AtomicU64,
     /// Implicit per-call bounce allocations (pool unavailable / alignment mismatch), by direction.
@@ -244,6 +250,7 @@ static COUNTERS: Counters = Counters {
     fallback_live_bytes: AtomicU64::new(0),
     peak_fallback_bytes: AtomicU64::new(0),
     cancelled_waits: AtomicU64::new(0),
+    small_private: [AtomicU64::new(0), AtomicU64::new(0)],
     waiting: AtomicU64::new(0),
     implicit_fallbacks: [AtomicU64::new(0), AtomicU64::new(0)],
     implicit_fallback_bytes: AtomicU64::new(0),
@@ -286,6 +293,9 @@ pub struct BounceStats {
     pub peak_fallback_bytes: u64,
     /// Waits for a buffer abandoned because the request was cancelled.
     pub cancelled_waits: u64,
+    /// Small transfers (padded size at most [`SMALL_PRIVATE_BOUNCE_BYTES`]) that used their own
+    /// per-call buffer and never touched the pool, per direction `[put, get]`, cumulative.
+    pub small_private: [u64; 2],
     /// Requests queued for buffers right now, across all nodes: the live queue depth (a request
     /// counts from the moment it joins a pool's FIFO until it is served or abandons the wait).
     pub waiting: u64,
@@ -319,12 +329,23 @@ pub fn bounce_stats() -> BounceStats {
         fallback_live_bytes: COUNTERS.fallback_live_bytes.load(Ordering::Relaxed),
         peak_fallback_bytes: COUNTERS.peak_fallback_bytes.load(Ordering::Relaxed),
         cancelled_waits: COUNTERS.cancelled_waits.load(Ordering::Relaxed),
+        small_private: l(&COUNTERS.small_private),
         waiting: COUNTERS.waiting.load(Ordering::Relaxed),
         implicit_fallbacks: l(&COUNTERS.implicit_fallbacks),
         implicit_fallback_bytes: COUNTERS.implicit_fallback_bytes.load(Ordering::Relaxed),
         pool_unavailable: COUNTERS.pool_unavailable.load(Ordering::Relaxed),
         alignment_mismatches: COUNTERS.alignment_mismatches.load(Ordering::Relaxed),
     }
+}
+
+/// Largest padded size of a transfer that bypasses the pool and uses a private per-call buffer
+/// (issue #296; see the module docs). 64 KiB: a fresh aligned allocation that small costs
+/// microseconds, far less than queueing for a pool buffer behind bulk transfers.
+pub(crate) const SMALL_PRIVATE_BOUNCE_BYTES: usize = 64 * 1024;
+
+/// Record one small transfer served from a private block buffer (outside the pool).
+pub(crate) fn note_small_private(dir: Direction) {
+    COUNTERS.small_private[dir.idx()].fetch_add(1, Ordering::Relaxed);
 }
 
 /// Record one IMPLICIT private bounce allocation of `bytes` (the pool could not serve the

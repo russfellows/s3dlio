@@ -66,12 +66,13 @@ fn snap() -> Snap {
     }
 }
 
-/// Pool leases or private bounce buffers used in direction `d` (0 = PUT, 1 = GET) between two
-/// snapshots.
+/// Bounce buffers used in direction `d` (0 = PUT, 1 = GET) between two snapshots: pool leases,
+/// private (implicit or busy-fallback) buffers, and the small-transfer private buffers.
 fn bounce_uses(a: &Snap, b: &Snap, d: usize) -> u64 {
     (b.pool.leases[d] - a.pool.leases[d])
         + (b.pool.implicit_fallbacks[d] - a.pool.implicit_fallbacks[d])
         + (b.pool.fallbacks[d] - a.pool.fallbacks[d])
+        + (b.pool.small_private[d] - a.pool.small_private[d])
 }
 
 /// How many pages of `path` are resident in the page cache (`mincore` on a shared mapping, which

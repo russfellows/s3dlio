@@ -84,7 +84,11 @@ async fn small_file_rates_buffered_vs_padded_o_direct() {
         "size", "conc", "buf PUT", "buf GET hot", "buf GET cold", "dio PUT", "dio GET"
     );
     for size in [1usize, 3901, 4095, 64 * 1024 - 1] {
-        for conc in [1usize, env_usize("S3DLIO_BENCH_CONCURRENCY", 32)] {
+        let mut concs = vec![1usize, env_usize("S3DLIO_BENCH_CONCURRENCY", 32)];
+        if size == 3901 {
+            concs.push(128);
+        }
+        for conc in concs {
             let mut row = Vec::new();
             for (name, min_io) in [("buf", 1usize << 30), ("dio", 0)] {
                 let store = Arc::new(ConfigurableFileSystemObjectStore::new(FileSystemConfig {
