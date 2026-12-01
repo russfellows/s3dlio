@@ -10,7 +10,7 @@ This implementation adds O_DIRECT file I/O support to s3dlio for high-performanc
 - `FileSystemConfig` struct with options for:
   - `direct_io`: Enable/disable O_DIRECT
   - `alignment`: System page size alignment (auto-detected)
-  - `min_io_size`: opt-out threshold (default 0 since 0.10.2): objects smaller than this use buffered I/O; 0 sends every object, however small, through O_DIRECT (padded to a block and truncated back; issue #296)
+  - `min_io_size`: opt-out threshold (default 0 since 0.10.2): whole-object `put`/`get`/`get_into` of objects smaller than this use buffered I/O (the streaming writer never does); 0 sends every object, however small, through O_DIRECT (padded to a block and truncated back; issue #296)
   - `sync_writes`: Enable O_SYNC for guaranteed durability
 
 ### 2. System Page Size Detection

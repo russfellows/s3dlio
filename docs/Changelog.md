@@ -12,18 +12,25 @@ therefore measured memory, not the device. Now every byte uses O_DIRECT:
 - **Writes**: the data is zero-padded to one alignment unit in an aligned bounce buffer, written with O_DIRECT, and the
   file is truncated back to its exact size. The streaming writer does the same for its unaligned tail, from its own
   aligned staging buffer, and makes the stream durable with ONE `fsync` after the truncate (it used to be two: one for
-  the O_DIRECT part and one for a separate buffered append). A crash between the padded write and the truncate leaves a
-  file one block long with zero padding, the same kind of window the aligned-body-then-tail write always had.
+  the O_DIRECT part and one for a separate buffered append). The whole-buffer PUT matches it: with `sync_writes` it now
+  also fsyncs after the truncate (O_SYNC covers the write, not the truncate), only when a truncate happened. Without
+  `sync_writes` a crash between the padded write and the truncate can leave a file one block long with zero padding.
+- **Small transfers never use the bounce pool.** A transfer whose padded size is at most 64 KiB (small PUT and
+  `get_into`, the sub-block tail of a larger one) uses its own per-call aligned buffer, so small-file create/read
+  rates are not capped by the number of pool pairs and never queue behind bulk transfers. New counter
+  `BounceStats::small_private` (`[put, get]`).
 - **Reads**: one O_DIRECT read of the rounded-up size; exactly `size` bytes are returned. `get_into` direct-reads the
   aligned prefix straight into an aligned destination and bounces only the last partial block (an unaligned
   destination is bounced as before).
 - **`FileSystemConfig::min_io_size` no longer means "below this, go buffered" by default.** It is now an explicit
   opt-out and defaults to 0 for every constructor (`default()`, `direct_io()`, `high_performance()`): set it to a
-  non-zero value only to send objects smaller than that through the page cache on purpose. An empty object is still
+  non-zero value only to send objects smaller than that through the page cache on purpose. It applies only to the
+  whole-object `put`, `get` and `get_into`; the streaming writer always uses O_DIRECT for its tail, and has no buffered
+  fallback when the filesystem refuses O_DIRECT (unchanged: its write fails). An empty object is still
   created with an ordinary write (there is no data to transfer). BEHAVIOUR CHANGE: small `direct://` objects are now
   slower than buffered ones whenever the device is slower than memory; that is what O_DIRECT means.
 - A filesystem that refuses O_DIRECT (EINVAL / EOPNOTSUPP) still falls back to buffered I/O, counted in
-  `direct_io_counters()` (`put_fallbacks`, `get_fallbacks`), for the small paths too.
+  `direct_io_counters()` (`put_fallbacks`, `get_fallbacks`), for the small `put`/`get`/`get_into` paths too.
 
 ### Fixed — `test_direct_put_cancel_intact` failed intermittently (#299)
 
@@ -37,7 +44,8 @@ number of requests queued for bounce buffers right now.
 
 The S3, Azure and GCS buffered writers reported the UNCOMPRESSED size, the `direct://` writer reported only the
 compressed bytes of its last block, and the `file://` writer reported 0 until it had been consumed by `finalize()`. All
-of them (and the Python `PyObjectWriter.finalize()` / `compressed_bytes()`) now report what is stored. The final size is
+of them (and the Python `PyObjectWriter.finalize()` / `compressed_bytes()`) now report what is stored; with
+compression off every writer, `file://` included, reports the plain size. The final size is
 only known once the compressor's frame is closed, so `ObjectWriter` has a new provided method `finish_compression()`
 (a no-op for writers that do not compress; `finalize()` calls it itself): call it before reading `compressed_bytes()`
 when you need the final number and `finalize()` would consume the writer first. Writing after `finish_compression()` is
