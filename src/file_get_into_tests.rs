@@ -33,9 +33,21 @@ fn direct_spec(path: &Path) -> LocalRead<'_> {
         provider: "direct",
         direct: Some(DirectParams {
             alignment: PAGE,
-            min_io_size: 0,
+            min_io_size: PAGE, // the older tests keep their buffered small-file behaviour
         }),
         page_cache: None,
+    }
+}
+
+/// The spec of the default store (`min_io_size` 0, #296): every file, however small, is read with
+/// O_DIRECT.
+fn direct_spec_all(path: &Path) -> LocalRead<'_> {
+    LocalRead {
+        direct: Some(DirectParams {
+            alignment: PAGE,
+            min_io_size: 0,
+        }),
+        ..direct_spec(path)
     }
 }
 
@@ -375,7 +387,11 @@ async fn every_refused_open_is_counted() {
 /// still works for it: a refused open, and an EINVAL on the (only) read, each fall back to
 /// buffered reads of exactly the file's bytes, counted once.
 #[tokio::test(flavor = "current_thread")]
+#[allow(clippy::await_holding_lock)] // current-thread test; the lock only excludes the log test
 async fn a_sub_block_file_falls_back_when_o_direct_is_refused() {
+    let _exclusive = FALLBACK_GLOBALS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let Some(dir) = odirect_dir() else { return };
     for len in [1usize, 100, 3901, PAGE - 1, PAGE + 1] {
         let data = pattern(len);
@@ -388,7 +404,7 @@ async fn a_sub_block_file_falls_back_when_o_direct_is_refused() {
         let mut back = backing(len);
         let progress = ReceiveProgress::new();
         get_into(
-            &direct_spec(&path),
+            &direct_spec_all(&path),
             &mut back.as_mut_slice()[1..1 + len],
             &progress,
         )
@@ -407,7 +423,7 @@ async fn a_sub_block_file_falls_back_when_o_direct_is_refused() {
             let mut back = backing(len);
             let progress = ReceiveProgress::new();
             get_into(
-                &direct_spec(&path),
+                &direct_spec_all(&path),
                 &mut back.as_mut_slice()[..len],
                 &progress,
             )
@@ -542,6 +558,9 @@ impl std::io::Write for LogBuf {
 /// still names the file and the cause).
 #[test]
 fn only_the_first_fallback_is_a_warning() {
+    let _exclusive = FALLBACK_GLOBALS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let log = LogBuf::default();
     let sink = log.clone();
     let subscriber = tracing_subscriber::fmt()
