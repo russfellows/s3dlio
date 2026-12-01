@@ -1263,7 +1263,7 @@ fn source<'a>(
     })
 }
 
-fn cancelled_io(e: BounceCancelled) -> io::Error {
+pub(crate) fn cancelled_io(e: BounceCancelled) -> io::Error {
     io::Error::new(io::ErrorKind::Interrupted, e)
 }
 

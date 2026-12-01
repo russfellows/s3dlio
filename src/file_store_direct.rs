@@ -541,6 +541,13 @@ fn write_all_direct_with(
             &|off, bytes| write_all_at(file()?, bytes, off),
         )?;
     if !pooled {
+        // A small PUT has no pool wait, so this is its only point to honour a cancellation that
+        // came before the blocking closure ran: never open (O_TRUNC) the old object then.
+        if small && cancel.load(std::sync::atomic::Ordering::Acquire) {
+            return Err(
+                crate::direct_bounce::cancelled_io(crate::direct_bounce::BounceCancelled).into(),
+            );
+        }
         ensure_open()?;
         for &(offset, len) in &direct_steps {
             write_all_at(file()?, &data[offset..offset + len], offset as u64)?;
@@ -3201,6 +3208,38 @@ mod direct_io_chunking_tests {
                 .custom_flags(libc::O_DIRECT)
                 .open(path)
                 .expect("this filesystem must support O_DIRECT (not tmpfs)")
+        }
+
+        /// #296 review: a small PUT (own per-call buffer, no pool wait) that is cancelled before
+        /// its blocking closure runs must not open the target: the old object stays intact.
+        #[test]
+        fn a_cancelled_small_put_leaves_the_old_object_intact() {
+            let Some(d) = dir() else { return };
+            let path = d.path().join("old.bin");
+            let old = pattern(10_000);
+            std::fs::write(&path, &old).unwrap();
+            let cancelled = std::sync::atomic::AtomicBool::new(true);
+            let opened = std::sync::atomic::AtomicBool::new(false);
+            let open = || {
+                opened.store(true, std::sync::atomic::Ordering::SeqCst);
+                Ok(open_direct_write(&path))
+            };
+            let err = write_all_direct_with(
+                &open,
+                &pattern(3901),
+                A,
+                PutStrategy::Pooled,
+                &AlignedBuf::new,
+                false,
+                &cancelled,
+            )
+            .expect_err("a cancelled small PUT must fail");
+            assert!(crate::direct_bounce::is_cancelled(&err), "{err:#}");
+            assert!(
+                !opened.load(std::sync::atomic::Ordering::SeqCst),
+                "the target was opened"
+            );
+            assert_eq!(std::fs::read(&path).unwrap(), old, "the old object changed");
         }
 
         /// #296: with `sync_writes` the whole-buffer PUT makes the TRUNCATE durable too (O_SYNC

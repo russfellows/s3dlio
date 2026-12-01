@@ -291,7 +291,6 @@ thread_local! {
     pub(crate) static REFUSE_DIRECT_OPEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-#[cfg(all(unix, test))]
 /// Tests that assert on the process-wide fallback counter or on the fallback log, and the tests
 /// that cause many fallbacks, exclude each other through this lock (the counter is shared by every
 /// parallel test; tracing's callsite-interest cache also makes a scoped subscriber miss events
@@ -299,6 +298,7 @@ thread_local! {
 #[cfg(test)]
 pub(crate) static FALLBACK_GLOBALS: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+#[cfg(all(unix, test))]
 thread_local! {
     /// Test hook: `(chunk offset, after)`: make the O_DIRECT attempt at that chunk fail with
     /// EINVAL once, before reading it (`after == false`) or after it was read in full
