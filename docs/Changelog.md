@@ -46,7 +46,9 @@ When a part of `ObjectStore::put_multipart` (or a buffered S3 writer's `finalize
 `AbortMultipartUpload` was still only spawned in the background (0.10.1 made the sink's `Drop` stop waiting, #303). A
 caller that checked the bucket right away could still see the upload, and a process that exited at once could leave it
 on the server. The failure path now aborts explicitly and returns the original error after the Abort was attempted (a
-failed Abort is logged, as before). Found because `test_issue208_per_endpoint_client` failed 15 to 19 runs in 20 on a
+failed Abort is logged, as before). The Python `MultipartUploadWriter.close()` and the async Parquet generator now
+do the same. The cost: when the server is unreachable, the error now comes back after the Abort's own attempt, at
+most one more operation timeout (`S3DLIO_OPERATION_TIMEOUT_SECS`, 60 s by default). Found because `test_issue208_per_endpoint_client` failed 15 to 19 runs in 20 on a
 96-core host; 0 in 20 with the fix.
 
 ### Fixed — `compressed_bytes` is the number of compressed bytes stored (#225)

@@ -432,23 +432,31 @@ pub async fn generate_and_write_parquet_schema_streaming(
         .await
         .context("CreateMultipartUpload failed")?;
 
-    while let Some(chunk) = rx.recv().await {
-        // Vec<u8> → Bytes::from() is zero-copy inside write().
-        sink.write(chunk)
+    let uploaded: Result<()> = async {
+        while let Some(chunk) = rx.recv().await {
+            // Vec<u8> → Bytes::from() is zero-copy inside write().
+            sink.write(chunk)
+                .await
+                .context("multipart write chunk failed")?;
+        }
+
+        // Propagate any generation error from the producer.
+        producer
             .await
-            .context("multipart write chunk failed")?;
+            .context("producer task panicked")?
+            .context("row group generation failed")?;
+
+        // Flush tail + CompleteMultipartUpload.
+        sink.finish()
+            .await
+            .context("CompleteMultipartUpload failed")?;
+        Ok(())
     }
-
-    // Propagate any generation error from the producer.
-    producer
-        .await
-        .context("producer task panicked")?
-        .context("row group generation failed")?;
-
-    // Flush tail + CompleteMultipartUpload.
-    sink.finish()
-        .await
-        .context("CompleteMultipartUpload failed")?;
-
-    Ok(())
+    .await;
+    if uploaded.is_err() {
+        // Abort explicitly before returning the error: dropping the sink only spawns the Abort
+        // (Drop never waits, #303). A failed Abort is logged by the sink.
+        let _ = sink.abort().await;
+    }
+    uploaded
 }

@@ -379,16 +379,14 @@ pub fn bounce_memory_cap() -> usize {
     topology().nodes() * cfg.pairs_per_node * 2 * cfg.buffer_size
 }
 
-/// A request was cancelled while it waited for bounce buffers: no I/O was started.
+/// A request was cancelled before any I/O started (while it waited for bounce buffers, or, for a
+/// small PUT that never waits, before it opened the target).
 #[derive(Debug)]
 pub struct BounceCancelled;
 
 impl std::fmt::Display for BounceCancelled {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "direct:// transfer cancelled while waiting for a bounce buffer"
-        )
+        write!(f, "direct:// transfer cancelled before any I/O was started")
     }
 }
 

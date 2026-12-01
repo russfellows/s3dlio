@@ -523,8 +523,8 @@ fn write_all_direct_with(
     // object whose padded size fits one small buffer (issue #296): it gets its own per-call
     // buffer, so small-file creates neither wait for a pool pair nor queue behind bulk PUTs, and
     // the target is opened at once (there is no wait a cancelled request could abandon, so the
-    // "a cancelled waiter never truncates the old object" rule of the pooled path holds
-    // trivially).
+    // "a cancelled request never truncates the old object" rule of the pooled path is kept by a
+    // cancel check before the open).
     let small = direct_steps.is_empty()
         && !chunks.is_empty()
         && chunks.iter().map(|c| c.io_len).sum::<usize>() <= SMALL_PRIVATE_BOUNCE_BYTES;
