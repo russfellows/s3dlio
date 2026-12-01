@@ -396,8 +396,14 @@ impl ObjectWriter for FileSystemWriter {
         Some(format!("crc32c:{:08x}", self.hasher.clone().finalize()))
     }
 
+    /// The bytes stored: the plain bytes when compression is off (the trait contract), and with
+    /// compression 0 until the frame is closed (see `finish_compression`), exact afterwards.
     fn compressed_bytes(&self) -> u64 {
-        self.compressed_bytes
+        if self.compression.is_enabled() {
+            self.compressed_bytes
+        } else {
+            self.bytes_written
+        }
     }
 
     /// Close the zstd frame. The encoder holds the whole compressed stream until now (nothing is

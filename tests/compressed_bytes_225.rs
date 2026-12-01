@@ -159,12 +159,40 @@ async fn buffered_writer_reports_the_compressed_size_not_the_plain_size() {
     }
 }
 
-/// With compression off every writer reports the plain size.
+/// With compression off every writer reports the plain size: while the stream is open, after
+/// `finish_compression()` (a no-op) and as the file's size once finalized. S3 here; Azure and GCS
+/// in the unit tests of src/object_store.rs (they need their feature flags).
 #[tokio::test]
 async fn without_compression_the_stored_size_is_the_plain_size() {
+    let data = payload(3901);
+
     let mut w = S3BufferedWriter::new("s3://bucket/key".to_string());
-    w.write_chunk(&payload(5000)).await.unwrap();
+    w.write_chunk(&data).await.unwrap();
+    assert_eq!(w.compressed_bytes(), 3901);
     w.finish_compression().unwrap();
-    assert_eq!(w.compressed_bytes(), 5000);
-    assert_eq!(w.bytes_written(), 5000);
+    assert_eq!(w.compressed_bytes(), 3901);
+    assert_eq!(w.bytes_written(), 3901);
+
+    // file:// (through the trait object, as the Python finalize() reads it).
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("plain-file");
+    let mut w = FileSystemWriter::new_with_compression(path.clone(), CompressionConfig::None)
+        .await
+        .unwrap();
+    w.write_chunk(&data).await.unwrap();
+    let (written, compressed) = finish_and_report(Box::new(w)).await;
+    assert_eq!((written, compressed), (3901, 3901), "file://");
+    assert_eq!(std::fs::metadata(&path).unwrap().len(), 3901);
+
+    // direct://
+    if let Some(tmp) = odirect::odirect_scratch_dir("compressed-bytes-225-plain-") {
+        let path = tmp.path().join("plain-direct");
+        let mut w = DirectIOWriter::new(path.clone(), FileSystemConfig::direct_io())
+            .await
+            .unwrap();
+        w.write_chunk(&data).await.unwrap();
+        let (written, compressed) = finish_and_report(Box::new(w)).await;
+        assert_eq!((written, compressed), (3901, 3901), "direct://");
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), 3901);
+    }
 }

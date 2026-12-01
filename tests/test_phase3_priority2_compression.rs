@@ -130,8 +130,8 @@ async fn test_compression_disabled() -> Result<()> {
     // Verify compression is disabled
     assert!(!writer.compression().is_enabled());
     assert_eq!(writer.compression(), CompressionConfig::None);
-    // When compression is disabled, compressed_bytes remains 0 (no compression tracking)
-    assert_eq!(writer.compressed_bytes(), 0);
+    // When compression is disabled, the stored size is the plain size (the trait contract, #225)
+    assert_eq!(writer.compressed_bytes(), test_data.len() as u64);
     assert_eq!(writer.compression_ratio(), 1.0);
 
     // Check that we actually wrote the data

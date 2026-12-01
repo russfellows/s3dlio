@@ -6680,6 +6680,38 @@ mod compressed_writer_seal_tests_218 {
         };
     }
 
+    macro_rules! plain_size_test {
+        ($name:ident, $writer:ty, $($cfg:meta),*) => {
+            $(#[$cfg])*
+            #[tokio::test]
+            async fn $name() {
+                let mut w = <$writer>::new("unused://bucket/key".to_string());
+                w.write_chunk(&[7u8; 3901]).await.expect("write_chunk");
+                // Without compression the stored size is the plain size, before and after the
+                // (no-op) close of the frame (#225).
+                assert_eq!(ObjectWriter::compressed_bytes(&w), 3901);
+                w.finish_compression().expect("finish_compression");
+                assert_eq!(ObjectWriter::compressed_bytes(&w), 3901);
+            }
+        };
+    }
+
+    plain_size_test!(
+        s3_writer_without_compression_stores_the_plain_size,
+        S3BufferedWriter,
+        cfg(all())
+    );
+    plain_size_test!(
+        azure_writer_without_compression_stores_the_plain_size,
+        AzureBufferedWriter,
+        cfg(feature = "backend-azure")
+    );
+    plain_size_test!(
+        gcs_writer_without_compression_stores_the_plain_size,
+        GcsBufferedWriter,
+        cfg(feature = "backend-gcs")
+    );
+
     seal_test!(
         s3_writer_seal_keeps_the_early_blocks,
         S3BufferedWriter,
