@@ -1,5 +1,30 @@
 # s3dlio Changelog
 
+## [0.10.2] - Unreleased
+
+### Fixed — `direct://` objects of any size go through O_DIRECT (#296)
+
+A `direct://` PUT, GET or `get_into` of an object below `min_io_size` (4 KiB by default, 64 KiB for
+`FileSystemConfig::high_performance()`), and the final partial block of every streaming-writer (`DirectIOWriter`)
+stream, used to go through the page cache without any sign of it. An IOR mdtest run (3901-byte files) over `direct://`
+therefore measured memory, not the device. Now every byte uses O_DIRECT:
+
+- **Writes**: the data is zero-padded to one alignment unit in an aligned bounce buffer, written with O_DIRECT, and the
+  file is truncated back to its exact size. The streaming writer does the same for its unaligned tail, from its own
+  aligned staging buffer, and makes the stream durable with ONE `fsync` after the truncate (it used to be two: one for
+  the O_DIRECT part and one for a separate buffered append). A crash between the padded write and the truncate leaves a
+  file one block long with zero padding, the same kind of window the aligned-body-then-tail write always had.
+- **Reads**: one O_DIRECT read of the rounded-up size; exactly `size` bytes are returned. `get_into` direct-reads the
+  aligned prefix straight into an aligned destination and bounces only the last partial block (an unaligned
+  destination is bounced as before).
+- **`FileSystemConfig::min_io_size` no longer means "below this, go buffered" by default.** It is now an explicit
+  opt-out and defaults to 0 for every constructor (`default()`, `direct_io()`, `high_performance()`): set it to a
+  non-zero value only to send objects smaller than that through the page cache on purpose. An empty object is still
+  created with an ordinary write (there is no data to transfer). BEHAVIOUR CHANGE: small `direct://` objects are now
+  slower than buffered ones whenever the device is slower than memory; that is what O_DIRECT means.
+- A filesystem that refuses O_DIRECT (EINVAL / EOPNOTSUPP) still falls back to buffered I/O, counted in
+  `direct_io_counters()` (`put_fallbacks`, `get_fallbacks`), for the small paths too.
+
 ## Version 0.10.1 — Bug fixes: op-log restart after `finalize_op_log()` (#294); caller-buffer GET (`get_into`) and typed HEAD (`head`) for `file://` and `direct://` (#295, #267); fork safety (#297); exit abort with daemon threads, Python < 3.13.8 (#298); sync wrappers inside a tokio `LocalSet` (#300); exit crash with async calls on CPython 3.14 (#302); requests stalled on a blocked runtime's pooled connection (#303); exit abort when an async call starts during shutdown, Python < 3.13.8 (#304)
 
 ### Fixed — Op-log can be restarted after `finalize_op_log()` (#294)

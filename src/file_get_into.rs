@@ -77,7 +77,8 @@ pub(crate) const GET_INTO_CHUNK_BYTES: usize = 16 * 1024 * 1024;
 pub(crate) struct DirectParams {
     /// The store's alignment for addresses, lengths and file offsets (never 0).
     pub(crate) alignment: usize,
-    /// Files smaller than this are read buffered (as `get` does).
+    /// Opt-out: a file smaller than this is read buffered (as `get` does). 0 (the default of
+    /// `direct_io()`): every file is read with O_DIRECT (issue #296).
     pub(crate) min_io_size: usize,
 }
 

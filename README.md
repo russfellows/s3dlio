@@ -263,7 +263,7 @@ Concurrent range downloads hide network latency by parallelizing HTTP range requ
 - ✅ **Azure Blob Storage**: concurrent range downloads for large files (`enable_range_engine: true` in `AzureConfig`); the speed-up has not been measured
 - ✅ **Google Cloud Storage**: concurrent range downloads for large files (`enable_range_engine: true` in `GcsConfig`); the speed-up has not been measured
 - ⚠️ **Local File System**: Rarely beneficial due to seek overhead (disabled by default)
-- ⚠️ **DirectIO**: Rarely beneficial due to O_DIRECT overhead (disabled by default)
+- ⚠️ **DirectIO**: Every byte of a `direct://` object goes through O_DIRECT, even objects smaller than one block and the unaligned tail of a stream (padded to a block, then truncated; #296). Rarely beneficial due to O_DIRECT overhead (disabled by default)
 
 **RangeEngine config flag defaults:**
 - **Status**: `enable_range_engine: false` by default in all per-store config structs

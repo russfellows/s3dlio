@@ -278,6 +278,15 @@ buffers, the result of a `direct://` GET) is written straight from the caller's 
 
 The default pool shape is **4 pairs x 16 MiB per NUMA node** (128 MiB per node, the same budget as the earlier 1 pair x 64 MiB). It is provisional: chosen from a discrete-event model of the pool, not from a hardware measurement, and to be confirmed with native counters on hardware. The model's advantage is for unaligned (bounced) scenarios, for example a high-concurrency mix of unaligned PUTs, where it estimates roughly 42 GB/s for 4 x 16 MiB against roughly 18 GB/s for 1 x 64 MiB at the same budget; page-aligned controls use no bounce memory and tie. A bounced object larger than 16 MiB takes more, smaller writes or reads than with a 64 MiB buffer (page-aligned transfers are unchanged). To restore the earlier shape set `S3DLIO_DIRECT_IO_BOUNCE_SIZE_MB=64` and `S3DLIO_DIRECT_IO_BOUNCE_PAIRS_PER_NODE=1`.
 
+**Small objects and `min_io_size` (#296).** Every byte of a `direct://` PUT, streaming write, GET and `get_into` uses
+O_DIRECT, however small the object is. An object (or the final partial block of a stream) shorter than one alignment unit
+(4 KiB) is written zero-padded to a whole block from an aligned bounce buffer and then truncated back to its exact size;
+it is read with one O_DIRECT read of the rounded-up size. `FileSystemConfig::min_io_size` is no longer a "go buffered
+below this" threshold by default: it is an explicit opt-out (a Rust API field, not an environment variable) and
+defaults to 0, meaning "never". A filesystem that refuses O_DIRECT still falls back to buffered I/O, counted in
+`direct_io_counters()`. A small PUT takes one pool buffer (it queues behind the same FIFO as any other bounced
+transfer); `bounce_stats().waiting` is the live queue depth.
+
 The streaming `direct://` writer (`DirectIOWriter`) stages up to 64 MiB in its own aligned buffer; a page-aligned
 chunk bypasses it. Before v0.9.128 `direct://` wrote and read 4 KiB per system call (issue #244).
 

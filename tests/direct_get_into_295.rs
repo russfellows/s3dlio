@@ -176,7 +176,7 @@ async fn the_path_taken_is_the_one_the_alignment_says() {
         );
     }
 
-    // ---- below the O_DIRECT threshold: buffered, never O_DIRECT --------------------------
+    // ---- a sub-block file is read with O_DIRECT too (#296): one bounced tail block ----------
     {
         let data = pattern(100);
         let uri = write(dir, "tiny", &data);
@@ -185,10 +185,14 @@ async fn the_path_taken_is_the_one_the_alignment_says() {
         read_and_check(&store, &uri, &data, &mut b, 0).await;
         let after = snap();
         assert_eq!(
-            after.io.direct_gets, before.io.direct_gets,
-            "100 bytes is below min_io_size"
+            after.io.direct_gets - before.io.direct_gets,
+            1,
+            "100 bytes is read with O_DIRECT"
         );
-        assert_eq!(bounce_uses(&before, &after), 0);
+        assert!(
+            bounce_uses(&before, &after) >= 1,
+            "the sub-block tail is bounced"
+        );
     }
 
     // ---- file:// served by the direct-I/O config is read O_DIRECT, like its `get` --------

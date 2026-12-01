@@ -23,7 +23,7 @@ use tracing::{debug, info, trace, warn};
 
 use crate::constants::{
     DEFAULT_DIRECTIO_RANGE_ENGINE_THRESHOLD, DEFAULT_DIRECT_IO_WRITER_STAGING_SIZE,
-    DEFAULT_MIN_IO_SIZE, DEFAULT_PAGE_SIZE, MAX_SINGLE_IO_BYTES,
+    DEFAULT_PAGE_SIZE, MAX_SINGLE_IO_BYTES,
 };
 use crate::object_store::{
     CompressionConfig, HeadMetadata, ObjectMetadata, ObjectStore, ObjectWriter, ReceiveProgress,
@@ -43,7 +43,16 @@ pub struct FileSystemConfig {
     pub direct_io: bool,
     /// Buffer alignment for O_DIRECT (typically system page size)
     pub alignment: usize,
-    /// Minimum I/O size for O_DIRECT operations
+    /// Opt-out threshold: with `direct_io` set, a non-empty object SMALLER than this many bytes is
+    /// read and written with ordinary buffered I/O instead of O_DIRECT (through the page cache).
+    ///
+    /// **Default 0: every byte of a `direct://` object goes through O_DIRECT, however small.**
+    /// A sub-block object is written zero-padded to one alignment unit from an aligned bounce
+    /// buffer and then truncated back to its exact size; it is read with one O_DIRECT read of the
+    /// rounded-up size (issue #296). Before 0.10.2 this field defaulted to the page size (or
+    /// 64 KiB) and silently sent small objects through the page cache; set it to a non-zero
+    /// value only to get that behaviour back on purpose. An empty object never needs a data
+    /// transfer, so it is created with an ordinary write whatever this value is.
     pub min_io_size: usize,
     /// Enable O_SYNC for synchronous writes
     pub sync_writes: bool,
@@ -65,7 +74,7 @@ impl Default for FileSystemConfig {
         Self {
             direct_io: false,
             alignment: page_size,
-            min_io_size: page_size,
+            min_io_size: 0,
             sync_writes: false,
             enable_range_engine: false, // Disabled by default due to O_DIRECT seek overhead (v0.9.6+)
             range_engine: RangeEngineConfig {
@@ -95,7 +104,7 @@ impl FileSystemConfig {
         Self {
             direct_io: true,
             alignment: page_size,
-            min_io_size: page_size,
+            min_io_size: 0,
             sync_writes: false,
             enable_range_engine: false, // Disabled by default due to O_DIRECT seek overhead (v0.9.6+)
             // DirectIO: higher threshold (16MB), lower concurrency (16)
@@ -125,7 +134,7 @@ impl FileSystemConfig {
         Self {
             direct_io: true,
             alignment: page_size,
-            min_io_size: DEFAULT_MIN_IO_SIZE,
+            min_io_size: 0,
             sync_writes: true,          // Ensure data hits storage
             enable_range_engine: false, // Disabled by default due to O_DIRECT seek overhead (v0.9.6+)
             // High performance: same as direct_io
@@ -785,7 +794,9 @@ impl Drop for CancelOnDrop {
 ///   the caller's memory, no copy;
 /// * any other data is copied once into an aligned staging buffer
 ///   ([`DEFAULT_DIRECT_IO_WRITER_STAGING_SIZE`]) that is written whenever it fills;
-/// * the unaligned tail is appended with buffered I/O at `finalize`.
+/// * the unaligned tail (< one alignment unit) is written at `finalize` as one zero-padded block
+///   with O_DIRECT (from the aligned staging buffer, no copy), and the file is then truncated
+///   back to its exact length (issue #296): every byte of the stream goes through O_DIRECT.
 ///
 /// Data is made durable ONCE, at `finalize` (like the other backends), unless
 /// `FileSystemConfig::sync_writes` is set, which asks for an fsync after every write.
@@ -1089,33 +1100,44 @@ impl ObjectWriter for DirectIOWriter {
         }
 
         if self.direct.is_some() {
-            // Hybrid: the aligned part of what is staged goes out with O_DIRECT, the
-            // unaligned remainder (< one alignment unit) is appended with buffered I/O.
+            // The aligned part of what is staged goes out with O_DIRECT; the unaligned remainder
+            // (< one alignment unit) goes out as ONE zero-padded block, also with O_DIRECT, and the
+            // file is truncated back to its exact length (issue #296). The block is written from
+            // the staging buffer in place: the remainder already sits at an aligned offset in it.
             let alignment = self.config.alignment.max(1);
             let aligned = round_down(self.staged, alignment);
             let remainder = self.staged - aligned;
             if aligned > 0 {
                 self.flush_staging(aligned)?;
             }
-            // The one durability point of a direct stream (unless sync_writes asked for more).
-            if let Some(file) = self.direct.take() {
-                blocking_io(|| sync_file(&file))?;
-            }
             if remainder > 0 {
-                let Some(staging) = self.staging.as_ref() else {
+                let (Some(file), Some(staging)) = (self.direct.as_ref(), self.staging.as_mut())
+                else {
                     bail!("internal error: staged bytes without a staging buffer");
                 };
-                // SAFETY: `[aligned, staged)` was filled by `stage_direct`.
-                let tail =
-                    unsafe { std::slice::from_raw_parts(staging.as_ptr().add(aligned), remainder) };
-                let path = self.path.clone();
+                let offset = self.direct_offset;
+                // SAFETY: `[aligned, staged)` was filled by `stage_direct`, and `aligned +
+                // alignment <= staging_cap` (the capacity is a multiple of the alignment and
+                // `staged < aligned + alignment <= cap`); the pad `[staged, aligned + alignment)`
+                // is zeroed here, so the whole block is initialised.
+                let block = unsafe {
+                    let base = staging.as_mut_ptr().add(aligned);
+                    std::ptr::write_bytes(base.add(remainder), 0, alignment - remainder);
+                    std::slice::from_raw_parts(base, alignment)
+                };
                 blocking_io(|| -> std::io::Result<()> {
-                    use std::io::Write;
-                    let mut buffered = std::fs::OpenOptions::new().append(true).open(&path)?;
-                    buffered.write_all(tail)?;
-                    buffered.flush()?;
-                    sync_file(&buffered)
+                    write_all_at(file, block, offset)?;
+                    file.set_len(offset + remainder as u64)
                 })?;
+                self.direct_offset += remainder as u64;
+                if self.config.sync_writes {
+                    blocking_io(|| sync_file(file))?;
+                }
+            }
+            // The one durability point of a direct stream (unless sync_writes asked for more),
+            // after the truncate.
+            if let Some(file) = self.direct.take() {
+                blocking_io(|| sync_file(&file))?;
             }
         } else if let Some(file) = self.file.take() {
             tokio::task::spawn_blocking(move || file.sync_all()).await??;
@@ -1400,7 +1422,7 @@ impl ConfigurableFileSystemObjectStore {
             return Ok(Bytes::new());
         }
 
-        // For small files or when O_DIRECT would be inefficient, use regular I/O
+        // Only the explicit opt-out sends a small object through the page cache (default 0: never).
         if file_size < self.config.min_io_size {
             return Ok(Bytes::from(fs::read(path).await?));
         }
@@ -1480,7 +1502,9 @@ impl ConfigurableFileSystemObjectStore {
             return Self::write_file_buffered(path, data).await;
         }
 
-        // For small files, use regular I/O
+        // Only the explicit opt-out sends a small object through the page cache (default 0: never).
+        // An object below one alignment unit is zero-padded to a block, written with O_DIRECT and
+        // truncated back by `write_all_direct`.
         if data.len() < self.config.min_io_size {
             return Self::write_file_buffered(path, data).await;
         }
@@ -3340,16 +3364,18 @@ mod direct_io_chunking_tests {
             }
             w.finalize().await.unwrap();
             let syncs = SYNC_CALLS.with(|c| c.get()) - before;
-            // EXACTLY two: one for the O_DIRECT file and one for the buffered sub-page tail
-            // (a bound like `<= 2` would also pass with zero, i.e. with durability removed).
+            // EXACTLY one: the padded tail block is written with O_DIRECT through the same
+            // descriptor and truncated before the single fsync (#296; it used to be a second
+            // fsync of a separately opened buffered append). A bound like `<= 1` would also pass
+            // with zero, i.e. with durability removed.
             assert_eq!(
-                syncs, 2,
-                "{syncs} fsyncs for an aligned-plus-tail stream (expected exactly 2)"
+                syncs, 1,
+                "{syncs} fsyncs for an aligned-plus-tail stream (expected exactly 1)"
             );
             assert_eq!(std::fs::read(&path).unwrap(), raw);
         }
 
-        /// A stream whose total length is page-aligned has no buffered tail: EXACTLY one fsync.
+        /// A stream whose total length is page-aligned has no padded tail block: EXACTLY one fsync.
         #[tokio::test]
         async fn streaming_writer_aligned_only_stream_syncs_exactly_once() {
             let Some(d) = dir() else { return };
