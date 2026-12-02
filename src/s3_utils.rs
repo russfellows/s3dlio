@@ -3444,9 +3444,17 @@ async fn put_object_multipart_on(
             None => MultipartUploadSink::new(&bucket, &key, cfg)?,
         };
         // Owned `Bytes` goes in as `Bytes`: sliced into parts, never copied (Rule #1).
-        sink.write_bytes_blocking(data)?;
-        sink.finish_blocking()?;
-        Ok::<(), anyhow::Error>(())
+        let uploaded = sink
+            .write_bytes_blocking(data)
+            .and_then(|()| sink.finish_blocking());
+        if uploaded.is_err() {
+            // Abort explicitly before returning the error: dropping the sink only SPAWNS the
+            // Abort (Drop never waits, #303), so the caller could see the failure while the
+            // upload still exists on the server, or the process could exit before the Abort is
+            // sent. A failed Abort is already logged by the sink and must not mask the cause.
+            let _ = sink.abort_blocking();
+        }
+        uploaded
     })
     .await
     .map_err(|e| anyhow::anyhow!("put_object_multipart_uri_async task panicked: {e}"))??;

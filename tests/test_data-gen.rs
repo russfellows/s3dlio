@@ -45,7 +45,9 @@ mod tests {
         let size = 8 * DGEN_BLOCK_SIZE; // 8 MiB
         let dedup = 3;
         let compress = 2;
-        let output_dir = "/tmp";
+        // A private directory: a fixed /tmp file fails with EACCES when another user created it.
+        let tmp = tempfile::tempdir().expect("temp dir");
+        let output_dir = tmp.path().to_str().expect("utf-8 temp path");
 
         let data = generate_data_simple(size, dedup, compress);
 
@@ -68,7 +70,9 @@ mod tests {
         let size = 4 * DGEN_BLOCK_SIZE; // 4 MiB
         let dedup = 3;
         let compress = 2;
-        let output_dir = "/tmp";
+        // A private directory: a fixed /tmp file fails with EACCES when another user created it.
+        let tmp = tempfile::tempdir().expect("temp dir");
+        let output_dir = tmp.path().to_str().expect("utf-8 temp path");
 
         for i in 0..4 {
             let data = generate_data_simple(size, dedup, compress);

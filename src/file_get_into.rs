@@ -77,7 +77,8 @@ pub(crate) const GET_INTO_CHUNK_BYTES: usize = 16 * 1024 * 1024;
 pub(crate) struct DirectParams {
     /// The store's alignment for addresses, lengths and file offsets (never 0).
     pub(crate) alignment: usize,
-    /// Files smaller than this are read buffered (as `get` does).
+    /// Opt-out: a file smaller than this is read buffered (as `get` does). 0 (the default of
+    /// `direct_io()`): every file is read with O_DIRECT (issue #296).
     pub(crate) min_io_size: usize,
 }
 
@@ -289,6 +290,13 @@ thread_local! {
     /// support O_DIRECT does.
     pub(crate) static REFUSE_DIRECT_OPEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
+
+/// Tests that assert on the process-wide fallback counter or on the fallback log, and the tests
+/// that cause many fallbacks, exclude each other through this lock (the counter is shared by every
+/// parallel test; tracing's callsite-interest cache also makes a scoped subscriber miss events
+/// that another thread emits from the same callsites at the same time).
+#[cfg(test)]
+pub(crate) static FALLBACK_GLOBALS: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 #[cfg(all(unix, test))]
 thread_local! {
@@ -784,13 +792,18 @@ mod tests {
     /// A filesystem (or file) that refuses O_DIRECT at open falls back to a buffered read into
     /// the same buffer: same bytes, the fallback counted, nothing written past the buffer.
     #[tokio::test(flavor = "current_thread")]
+    #[allow(clippy::await_holding_lock)] // current-thread test
     async fn a_refused_o_direct_open_falls_back_to_a_buffered_read() {
+        let _exclusive = FALLBACK_GLOBALS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("f.bin");
         let data = pattern(3 * MIB + 5);
         std::fs::write(&path, &data).unwrap();
 
         let before = crate::file_store_direct::direct_io_counters();
+        TEST_FALLBACKS.with(|c| c.set(0));
         REFUSE_DIRECT_OPEN.with(|r| r.set(true));
         let mut dst = vec![0xA5u8; data.len() + 16];
         let progress = ReceiveProgress::new();
@@ -810,16 +823,24 @@ mod tests {
             after.get_fallbacks > before.get_fallbacks,
             "the fallback is counted"
         );
+        // Not `direct_gets == before`: that counter is process-wide and the `direct://` unit
+        // tests of other modules do successful direct gets in parallel (small objects are direct
+        // since #296). This thread's own counter proves the fallback.
         assert_eq!(
-            after.direct_gets, before.direct_gets,
-            "it was not a direct get"
+            TEST_FALLBACKS.with(|c| c.get()),
+            1,
+            "one fallback, not a direct get"
         );
     }
 
     /// An error that is NOT a refusal of O_DIRECT is never retried buffered: a directory is a
     /// plain typed failure, and no fallback is counted.
     #[tokio::test(flavor = "current_thread")]
+    #[allow(clippy::await_holding_lock)] // current-thread test
     async fn a_directory_is_not_retried_buffered() {
+        let _exclusive = FALLBACK_GLOBALS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let dir = tempfile::tempdir().unwrap();
         let before = crate::file_store_direct::direct_io_counters();
         let err = get_into(

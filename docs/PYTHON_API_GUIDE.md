@@ -332,9 +332,12 @@ is copied **once** through a warm, reused, page-aligned bounce buffer (16 MiB by
 shared by PUTs and GETs, ping-pong so the copy of the next chunk overlaps the write of the current one; see
 `docs/Environment_Variables.md`). The last partial block of a PUT is always bounced (a zero-padded 4 KiB block).
 `direct://` GET returns page-aligned memory (by default read straight into one fresh aligned buffer), so for
-objects of at least `min_io_size` (4 KiB) on a store with the range engine off (the default),
+objects on a store with the range engine off (the default),
 `s3dlio.get("direct://...")` followed by `put_bytes("direct://...", data)` needs no bounce copy of the body
-(only that final padded block). Smaller objects use buffered I/O.
+(only that final padded block). Objects of any size use O_DIRECT, down to 1 byte (#296): an object smaller than
+one block is written zero-padded to a block and truncated to its exact size, and read with one O_DIRECT read of the
+rounded-up size, so the page cache is never involved (the Rust `FileSystemConfig::min_io_size` is an explicit opt-out
+that defaults to 0, it is no longer a "below this, go buffered" threshold).
 
 **Contract for buffers that are read in place** (`put_bytes` and `put_many` for the whole call; `put_bytes_async`,
 `put_many_async` and the `MultiEndpointStore` writes by default, until the awaitable completes):

@@ -6,6 +6,17 @@
 // A direct:// PUT that is cancelled while it WAITS for bounce buffers must leave the previous
 // object intact: the target is created/truncated only once the buffers are leased (it used to be
 // opened with O_TRUNC first, so a cancelled waiter left an EMPTY object over a good one).
+//
+// Two things made this test fail intermittently (issue #299), both of the TEST, not of the pool:
+//   1. The pool is per NUMA node and a PUT leases from the node of the CPU its blocking thread
+//      happens to run on. On a multi-node machine a "waiter" that lands on the other node finds
+//      that node's pair free and starts writing instead of waiting. The test therefore pins
+//      itself, before it starts the runtime (whose threads inherit the mask), to the CPUs of ONE
+//      node, so all of its PUTs use one pool whatever the scheduler does.
+//   2. It slept 100 ms on a runtime worker (blocking it) and assumed B and C had reached the
+//      wait by then; under load they may not even have been polled yet, and aborting a task
+//      that has not reached the pool means no wait is ever abandoned. It now waits until
+//      `bounce_stats().waiting` says both are really queued.
 
 #[path = "common/odirect.rs"]
 mod odirect;
@@ -21,6 +32,63 @@ use std::time::{Duration, Instant};
 
 const MIB: usize = 1024 * 1024;
 
+/// Parse a sysfs cpulist ("0,2,4-7") into CPU numbers.
+fn parse_cpulist(list: &str) -> Vec<usize> {
+    let mut cpus = Vec::new();
+    for part in list.trim().split(',').filter(|p| !p.is_empty()) {
+        match part.split_once('-') {
+            Some((a, b)) => {
+                if let (Ok(a), Ok(b)) = (a.parse::<usize>(), b.parse::<usize>()) {
+                    cpus.extend(a..=b);
+                }
+            }
+            None => cpus.extend(part.parse::<usize>()),
+        }
+    }
+    cpus
+}
+
+/// Restrict the calling thread (and every thread it creates later) to the CPUs of the NUMA node
+/// it is running on, so that every PUT of this test leases from the same node's pool. Does
+/// nothing on a host without NUMA information (one node anyway).
+fn pin_to_current_numa_node() {
+    // SAFETY: sched_getcpu has no preconditions.
+    let cpu = unsafe { libc::sched_getcpu() };
+    let Ok(cpu) = usize::try_from(cpu) else {
+        return;
+    };
+    let Ok(nodes) = std::fs::read_dir("/sys/devices/system/node") else {
+        return;
+    };
+    for node in nodes.flatten() {
+        let name = node.file_name();
+        if !name.to_string_lossy().starts_with("node") {
+            continue;
+        }
+        let Ok(list) = std::fs::read_to_string(node.path().join("cpulist")) else {
+            continue;
+        };
+        let cpus = parse_cpulist(&list);
+        if !cpus.contains(&cpu) {
+            continue;
+        }
+        // SAFETY: cpu_set_t is plain data; the libc macros only touch it.
+        unsafe {
+            let mut allowed: libc::cpu_set_t = std::mem::zeroed();
+            libc::sched_getaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &mut allowed);
+            let mut set: libc::cpu_set_t = std::mem::zeroed();
+            libc::CPU_ZERO(&mut set);
+            for &c in &cpus {
+                if c < libc::CPU_SETSIZE as usize && libc::CPU_ISSET(c, &allowed) {
+                    libc::CPU_SET(c, &mut set);
+                }
+            }
+            libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &set);
+        }
+        return;
+    }
+}
+
 fn pattern(len: usize, seed: usize) -> Vec<u8> {
     (0..len)
         .map(|i| ((i + seed).wrapping_mul(131) ^ ((i + seed) >> 8).wrapping_mul(7)) as u8)
@@ -35,8 +103,20 @@ async fn wait_for(what: &str, cond: impl Fn() -> bool) {
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn cancelling_a_put_that_waits_for_buffers_leaves_the_old_object_intact() {
+#[test]
+fn cancelling_a_put_that_waits_for_buffers_leaves_the_old_object_intact() {
+    // Pin BEFORE the runtime exists: its worker threads, and the blocking threads they start,
+    // inherit the mask.
+    pin_to_current_numa_node();
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
+        .enable_all()
+        .build()
+        .expect("runtime")
+        .block_on(cancelling_a_put_that_waits_for_buffers_leaves_the_old_object_intact_body());
+}
+
+async fn cancelling_a_put_that_waits_for_buffers_leaves_the_old_object_intact_body() {
     let Some(dir) = odirect::odirect_scratch_dir("direct-put-cancel-intact-") else {
         return;
     };
@@ -74,7 +154,6 @@ async fn cancelling_a_put_that_waits_for_buffers_leaves_the_old_object_intact() 
     .await;
 
     // B: PUT of other data over x.bin, and C: a PUT of a NEW object. Both queue behind A.
-    let waiters = before.waited[0];
     let b = {
         let store = store.clone();
         let x = x.clone();
@@ -85,18 +164,20 @@ async fn cancelling_a_put_that_waits_for_buffers_leaves_the_old_object_intact() 
         let n = fresh_name.clone();
         tokio::spawn(async move { store.put(&n, Bytes::from(pattern(5 * MIB, 4))).await })
     };
+    // Both are really queued for buffers (not merely spawned): deterministic, no sleeping.
     wait_for("B and C to queue", || {
-        bounce_stats().leases[0] == before.leases[0] + 1 && !a.is_finished() && {
-            std::thread::sleep(Duration::from_millis(100));
-            true
-        }
+        bounce_stats().waiting >= before.waiting + 2
     })
     .await;
+    assert_eq!(
+        bounce_stats().leases[0],
+        before.leases[0] + 1,
+        "only A may hold the pair; B and C are waiting"
+    );
     assert!(
         !a.is_finished(),
         "A finished too early for this test to mean anything"
     );
-    let _ = waiters;
 
     // Cancel both waiters.
     b.abort();

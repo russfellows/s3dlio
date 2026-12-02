@@ -1,5 +1,79 @@
 # s3dlio Changelog
 
+## Version 0.10.2 — Bug fixes: every byte of a `direct://` object goes through O_DIRECT (#296); a failed multipart upload is aborted before the error is returned (#309); `compressed_bytes` is the stored size on every backend (#225); intermittent `test_direct_put_cancel_intact` (#299)
+
+### Fixed — `direct://` objects of any size go through O_DIRECT (#296)
+
+A `direct://` PUT, GET or `get_into` of an object below `min_io_size` (4 KiB by default, 64 KiB for
+`FileSystemConfig::high_performance()`), and the final partial block of every streaming-writer (`DirectIOWriter`)
+stream, used to go through the page cache without any sign of it. An IOR mdtest run (3901-byte files) over `direct://`
+therefore measured memory, not the device. Now every byte uses O_DIRECT:
+
+- **Writes**: the data is zero-padded to one alignment unit in an aligned bounce buffer, written with O_DIRECT, and the
+  file is truncated back to its exact size. The streaming writer does the same for its unaligned tail, from its own
+  aligned staging buffer, and makes the stream durable with ONE `fsync` after the truncate (it used to be two: one for
+  the O_DIRECT part and one for a separate buffered append). The whole-buffer PUT matches it: with `sync_writes` it now
+  also fsyncs after the truncate (O_SYNC covers the write, not the truncate), only when a truncate happened. Without
+  `sync_writes` a crash between the padded write and the truncate can leave a file one block long with zero padding.
+- **Small transfers never use the bounce pool.** A transfer whose padded size is at most 64 KiB (small PUT and
+  `get_into`, the sub-block tail of a larger one) uses its own per-call aligned buffer, so small-file create/read
+  rates are not capped by the number of pool pairs and never queue behind bulk transfers. New counter
+  `BounceStats::small_private` (`[put, get]`).
+- **Reads**: one O_DIRECT read of the rounded-up size; exactly `size` bytes are returned. `get_into` direct-reads the
+  aligned prefix straight into an aligned destination and bounces only the last partial block (an unaligned
+  destination is bounced as before).
+- **`FileSystemConfig::min_io_size` no longer means "below this, go buffered" by default.** It is now an explicit
+  opt-out and defaults to 0 for every constructor (`default()`, `direct_io()`, `high_performance()`): set it to a
+  non-zero value only to send objects smaller than that through the page cache on purpose. It applies only to the
+  whole-object `put`, `get` and `get_into`; the streaming writer always uses O_DIRECT for its tail, and has no buffered
+  fallback when the filesystem refuses O_DIRECT (unchanged: its write fails). An empty object is still
+  created with an ordinary write (there is no data to transfer). BEHAVIOUR CHANGE: small `direct://` objects are now
+  slower than buffered ones whenever the device is slower than memory; that is what O_DIRECT means.
+- A filesystem that refuses O_DIRECT (EINVAL / EOPNOTSUPP) still falls back to buffered I/O, counted in
+  `direct_io_counters()` (`put_fallbacks`, `get_fallbacks`), for the small `put`/`get`/`get_into` paths too.
+
+### Fixed — `test_direct_put_cancel_intact` failed intermittently (#299)
+
+The test, not the pool, was at fault, in two ways: on a multi-NUMA-node machine a PUT that landed on the other
+node's CPUs leased that node's free buffer pair instead of waiting, and the test aborted its "waiting" PUTs after a
+fixed 100 ms sleep that blocked a runtime worker, before they had reached the pool. The test now pins itself to one
+node and waits until both PUTs are really queued. To make that observable `BounceStats` has a new field `waiting`: the
+number of requests queued for bounce buffers right now.
+
+### Fixed — a failed `put_multipart` returns only after its upload was aborted (#309)
+
+When a part of `ObjectStore::put_multipart` (or a buffered S3 writer's `finalize`) failed, the error came back while the
+`AbortMultipartUpload` was still only spawned in the background (0.10.1 made the sink's `Drop` stop waiting, #303). A
+caller that checked the bucket right away could still see the upload, and a process that exited at once could leave it
+on the server. The failure path now aborts explicitly and returns the original error after the Abort was attempted (a
+failed Abort is logged, as before). The Python `MultipartUploadWriter.close()` and the async Parquet generator now
+do the same. The cost: when the server is unreachable, the error now comes back after the Abort's own attempt, at
+most one more operation timeout (`S3DLIO_OPERATION_TIMEOUT_SECS`, 60 s by default). Found because `test_issue208_per_endpoint_client` failed 15 to 19 runs in 20 on a
+96-core host; 0 in 20 with the fix.
+
+### Fixed — `compressed_bytes` is the number of compressed bytes stored (#225)
+
+The S3, Azure and GCS buffered writers reported the UNCOMPRESSED size, the `direct://` writer reported only the
+compressed bytes of its last block, and the `file://` writer reported 0 until it had been consumed by `finalize()`. All
+of them (and the Python `PyObjectWriter.finalize()` / `compressed_bytes()`) now report what is stored; with
+compression off every writer, `file://` included, reports the plain size. The final size is
+only known once the compressor's frame is closed, so `ObjectWriter` has a new provided method `finish_compression()`
+(a no-op for writers that do not compress; `finalize()` calls it itself): call it before reading `compressed_bytes()`
+when you need the final number and `finalize()` would consume the writer first. Writing after `finish_compression()` is
+an error. The Python `finalize()` returns `(bytes_written, compressed_bytes)` with the true compressed size.
+
+### Validation
+
+- Rust: `cargo fmt`; clippy with `-D warnings` (default, `full-backends`, `arrow-backend`); the full default-feature
+  test run (2041 passed, 0 failed, 60 ignored, 231 test binaries); the library tests with `full-backends` (1228
+  passed) and with `arrow-backend` (975 passed); `test_direct_put_cancel_intact` 20 runs in a row on a 2-NUMA-node
+  host (20 passed).
+- Python 3.12, wheel built as CI builds it (`extension-module,backend-azure,test-hooks`) with `pytest`,
+  `pytest-asyncio` and `numpy`: the whole `python/tests` suite (1328 passed, 0 failed, 97 skipped for optional
+  packages and live services) and CI's op-log and exit tests in `tests/` (31 passed).
+- Test hygiene: `tests/test_data-gen.rs` and `python/tests/test_data_gen_methods.py` write to private temporary
+  directories instead of fixed `/tmp` paths (which fail with "Permission denied" when another user created them).
+
 ## Version 0.10.1 — Bug fixes: op-log restart after `finalize_op_log()` (#294); caller-buffer GET (`get_into`) and typed HEAD (`head`) for `file://` and `direct://` (#295, #267); fork safety (#297); exit abort with daemon threads, Python < 3.13.8 (#298); sync wrappers inside a tokio `LocalSet` (#300); exit crash with async calls on CPython 3.14 (#302); requests stalled on a blocked runtime's pooled connection (#303); exit abort when an async call starts during shutdown, Python < 3.13.8 (#304)
 
 ### Fixed — Op-log can be restarted after `finalize_op_log()` (#294)

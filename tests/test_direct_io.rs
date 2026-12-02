@@ -211,8 +211,8 @@ async fn test_direct_io_config_uses_page_size() -> Result<()> {
     assert!(config.alignment >= 512);
     assert!(config.alignment <= 65536);
 
-    // Alignment and min_io_size should be the same for basic direct I/O
-    assert_eq!(config.alignment, config.min_io_size);
+    // No buffered short-cut for small objects: every byte goes through O_DIRECT (issue #296)
+    assert_eq!(config.min_io_size, 0);
 
     println!("Direct I/O alignment: {} bytes", config.alignment);
 

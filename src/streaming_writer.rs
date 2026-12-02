@@ -180,6 +180,10 @@ impl ObjectWriter for StreamingDataWriter {
         self.writer.compressed_bytes()
     }
 
+    fn finish_compression(&mut self) -> Result<()> {
+        self.writer.finish_compression()
+    }
+
     fn checksum(&self) -> Option<String> {
         // Return checksum of generated data (before compression)
         Some(format!("crc32c:{:08x}", self.hasher.clone().finalize()))

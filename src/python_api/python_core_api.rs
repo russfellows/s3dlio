@@ -3932,6 +3932,10 @@ impl PyObjectWriter {
                 .take()
                 .ok_or_else(|| PyRuntimeError::new_err("Writer already finalized"))?;
             let stats = submit_io(async move {
+                let mut writer = writer;
+                // Close the compression frame first so `compressed_bytes` is the number of
+                // bytes stored, not what the encoder had emitted so far (issue #225).
+                writer.finish_compression()?;
                 let stats = snapshot_final_writer_stats(writer.as_ref());
                 writer.finalize().await?;
                 Ok::<WriterStats, anyhow::Error>(stats)

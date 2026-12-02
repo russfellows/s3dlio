@@ -754,7 +754,14 @@ impl PyMultipartUploadWriter {
             // `owned` (the sink, with any parts it still queues) is dropped before the closure
             // returns, so no clone of a borrowed buffer survives it except in-flight uploads.
             let mut owned = inner;
-            owned.finish_blocking()
+            let finished = owned.finish_blocking();
+            if finished.is_err() {
+                // Abort explicitly: dropping the sink only spawns the Abort (Drop never waits,
+                // #303), so close() could raise while the upload still exists on the server.
+                // A failed Abort is logged by the sink and must not mask the cause.
+                let _ = owned.abort_blocking();
+            }
+            finished
         });
         // Zero-copy writes: wait until no part references the caller's buffers any more, and
         // release the exports, however the upload ended.
