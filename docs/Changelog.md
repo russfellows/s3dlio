@@ -20,6 +20,20 @@ reads the variable for both builders and for `list_buckets`:
 **Behavior change:** anyone who already sets `AWS_S3_ADDRESSING_STYLE=virtual` (or `auto`) will now see
 it take effect for all object requests. A per-endpoint override of the style is not supported; both
 builders follow the variable.
+### Fixed — Python `create_direct_filesystem_writer` now uses O_DIRECT (#311)
+
+The factory built its store with the default, buffered file system configuration, so the writer never
+opened its file with `O_DIRECT` and every byte went through the page cache, even for a `direct://` URI.
+It now uses the same O_DIRECT path as the rest of `direct://` (padded tail, one `fsync` after the
+truncate). Found and fixed by [htazq](https://github.com/htazq) in
+[htazq/s3dlio@a6131cb](https://github.com/htazq/s3dlio/commit/a6131cb); thank you.
+
+**Behavior change:** on a file system that refuses O_DIRECT (some tmpfs, FUSE and network file systems)
+the writer now fails when it opens the file (EINVAL), instead of silently writing through the page
+cache. A `file://` URI given to this factory is also opened with O_DIRECT, because the factory is the
+direct writer. `create_filesystem_writer` is unchanged (buffered). New test:
+`python/tests/test_direct_filesystem_writer_odirect.py`, run in CI.
+
 
 ## Version 0.10.2 — Bug fixes: every byte of a `direct://` object goes through O_DIRECT (#296); a failed multipart upload is aborted before the error is returned (#309); `compressed_bytes` is the stored size on every backend (#225); intermittent `test_direct_put_cancel_intact` (#299)
 

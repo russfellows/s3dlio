@@ -4062,7 +4062,7 @@ pub fn create_direct_filesystem_writer(
 
     py.detach(|| {
         submit_io(async move {
-            let store = ConfigurableFileSystemObjectStore::new(Default::default());
+            let store = ConfigurableFileSystemObjectStore::with_direct_io();
             let writer = store
                 .create_writer(&uri, opts)
                 .await
