@@ -745,6 +745,8 @@ AWS_ENDPOINT_URL=https://your-s3-endpoint
 AWS_REGION=us-east-1
 ```
 
+Optional: `AWS_S3_ADDRESSING_STYLE=path|virtual|auto` (default `path`). Use `virtual` for services that accept only virtual-hosted requests (`http://bucket.endpoint/key`); it applies to every S3 request, for all endpoints.
+
 ### `.env` files
 
 These settings can be exported in the shell or put in a `.env` file. Whether s3dlio reads a `.env`

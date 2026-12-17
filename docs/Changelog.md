@@ -1,5 +1,26 @@
 # s3dlio Changelog
 
+## Unreleased
+
+### Fixed — `AWS_S3_ADDRESSING_STYLE` now applies to every S3 request (#315)
+
+Both S3 client builders (the process-wide client and the per-endpoint client) forced path-style
+addressing, so `AWS_S3_ADDRESSING_STYLE` was honoured only when listing buckets. Some S3-compatible
+services accept only virtual-hosted requests and could not be used at all. Now one shared parser
+reads the variable for both builders and for `list_buckets`:
+
+- `path` (also unset or empty): `http://endpoint/bucket/key`, exactly as before.
+- `virtual` or `auto` (case-insensitive, trimmed): `http://bucket.endpoint/key`, where the AWS SDK can
+  put the bucket in the host name. For an IP-address endpoint, or a bucket name that cannot be a host
+  name, the SDK sends path-style requests; `virtual` with an IP-address endpoint logs one warning.
+- Any other value is an error naming the variable, the value and the accepted values, returned by
+  the first S3 operation.
+- The style in use is logged at info level when a client is built.
+
+**Behavior change:** anyone who already sets `AWS_S3_ADDRESSING_STYLE=virtual` (or `auto`) will now see
+it take effect for all object requests. A per-endpoint override of the style is not supported; both
+builders follow the variable.
+
 ## Version 0.10.2 — Bug fixes: every byte of a `direct://` object goes through O_DIRECT (#296); a failed multipart upload is aborted before the error is returned (#309); `compressed_bytes` is the stored size on every backend (#225); intermittent `test_direct_put_cancel_intact` (#299)
 
 ### Fixed — `direct://` objects of any size go through O_DIRECT (#296)
