@@ -1,6 +1,6 @@
 # s3dlio Changelog
 
-## Unreleased
+## Version 0.10.4 — 2026-12-18 — Bug fixes and safeguards: `AWS_S3_ADDRESSING_STYLE` applies to every S3 request (#315); a recursive delete needs `--force` or a `*` (#227, behavior change); Python `create_direct_filesystem_writer` uses O_DIRECT (#311)
 
 ### Fixed — `AWS_S3_ADDRESSING_STYLE` now applies to every S3 request (#315)
 
@@ -63,6 +63,12 @@ cache. A `file://` URI given to this factory is also opened with O_DIRECT, becau
 direct writer. `create_filesystem_writer` is unchanged (buffered). New test:
 `python/tests/test_direct_filesystem_writer_odirect.py`, run in CI.
 
+
+### Validation
+
+- Rust: `cargo fmt --check`; clippy as CI runs it (`--no-default-features --features arrow-backend --offline -- -D warnings`); the full default-feature test run (2067 passed, 0 failed, 60 ignored).
+- Python 3.12, wheel built as CI builds it (`extension-module,backend-azure,test-hooks`): every Python step of CI passed (Azure backend, op-log, get_into/O_DIRECT/delete guard, exit with daemon threads, multipart abort at exit, fork safety), plus `tests/test_python_delete_contract_212.py`.
+- A wire check of `s3-cli stat` against a local server: unset gives `HEAD /testbucket/dir/key.bin` with Host `localhost:PORT`; `virtual` gives `HEAD /dir/key.bin` with Host `testbucket.localhost:PORT`; an invalid value is an error and sends nothing.
 
 ## Version 0.10.2 — Bug fixes: every byte of a `direct://` object goes through O_DIRECT (#296); a failed multipart upload is aborted before the error is returned (#309); `compressed_bytes` is the stored size on every backend (#225); intermittent `test_direct_put_cancel_intact` (#299)
 
