@@ -27,7 +27,7 @@ echo "  Files created: $(find ${TEST_DIR} -type f | wc -l)"
 echo ""
 
 echo "Test 1: Deleting 100 files with delete_batch..."
-time ${CLI} delete --recursive "${TEST_URI}/"
+time ${CLI} delete --recursive --force "${TEST_URI}/"
 echo "  Remaining files: $(find ${TEST_DIR} -type f 2>/dev/null | wc -l)"
 echo ""
 
@@ -41,7 +41,7 @@ echo "  Files created: $(find ${TEST_DIR} -type f | wc -l)"
 echo ""
 
 echo "Test 2: Deleting 1000 files with delete_batch..."
-time ${CLI} delete --recursive "${TEST_URI}/"
+time ${CLI} delete --recursive --force "${TEST_URI}/"
 echo "  Remaining files: $(find ${TEST_DIR} -type f 2>/dev/null | wc -l)"
 echo ""
 
@@ -55,7 +55,7 @@ echo "  Files created: $(find ${TEST_DIR} -type f | wc -l)"
 echo ""
 
 echo "Test 3: Deleting 5000 files with delete_batch..."
-time ${CLI} delete --recursive "${TEST_URI}/"
+time ${CLI} delete --recursive --force "${TEST_URI}/"
 echo "  Remaining files: $(find ${TEST_DIR} -type f 2>/dev/null | wc -l)"
 echo ""
 
@@ -71,7 +71,7 @@ echo "  Files matching 'test_': $(find ${TEST_DIR} -name 'test_*' | wc -l)"
 echo ""
 
 echo "Test 4: Deleting only 'test_*' files with pattern..."
-time ${CLI} delete --recursive --pattern 'test_' "${TEST_URI}/"
+time ${CLI} delete --recursive --force --pattern 'test_' "${TEST_URI}/"
 echo "  Remaining files: $(find ${TEST_DIR} -type f | wc -l)"
 echo "  Remaining 'other_' files: $(find ${TEST_DIR} -name 'other_*' | wc -l)"
 echo ""

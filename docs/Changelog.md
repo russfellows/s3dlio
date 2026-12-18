@@ -20,6 +20,35 @@ reads the variable for both builders and for `list_buckets`:
 **Behavior change:** anyone who already sets `AWS_S3_ADDRESSING_STYLE=virtual` (or `auto`) will now see
 it take effect for all object requests. A per-endpoint override of the style is not supported; both
 builders follow the variable.
+### Changed (behavior change) — a recursive delete needs `--force` or a `*` (#227)
+
+`s3-cli delete -r s3://bucket/` (or `delete -r s3://bucket/folder/`) used to delete every object below it with
+no safeguard, so a typo that dropped the key part could empty a bucket. Now **every recursive delete must show
+intent**, or it is refused at once (non-zero exit, no delete request sent, never a prompt, standard input is not read):
+
+- `--force` (short `-f`; `-rf`, `-fr` and `-r -f` all work, like `rm -rf`): `delete -rf s3://bucket/folder/`.
+  Without `-r`, `-f` changes nothing.
+- or a `*` in the URI: `delete -r 's3://bucket/folder/*'` (quote it, a shell may expand it).
+- The error shows both forms for the exact URI typed. A bucket root follows the same rule.
+- Python: `delete(uri, recursive=True)` needs `force=True` or a `*`, else `RuntimeError`; new keyword `force=False`.
+- Same rule for `s3://`, `gs://`, `az://`, `file://` and `direct://`. A delete without `-r` is unchanged.
+
+**Second behavior change:** with `-r`, a `*` now crosses directory levels, like `**` (`delete -r 's3://b/logs/app*'`
+selects every key starting with `logs/app`, at any depth; `delete -r 's3://b/x/*'` is everything below `x/`). `**` works
+as before. Without `-r` nothing changes (a plain `delete 's3://b/x/*'` still sends one request for that exact key).
+
+**Third change, without `-r`:** a `*` in a plain `delete` is now a one-level glob (only the objects directly in that
+folder, nested ones stay; no `--force` needed), using the same selection code as `-r`. Before, the whole URI was one
+exact key, so `delete s3://b/x/*` sent one request for a key literally named `x/*`. A URI without `*` is unchanged. Only `s3://` has glob listing (#220): on other schemes a plain `delete` stays an exact name.
+A key that contains a literal `*` can no longer be deleted by name with `delete`: the `*` is always a wildcard, and
+there is no escape for it (same as for `list`); deleting it needs the library or another tool.
+
+**All scripts and programs that use a recursive delete need this change** (add `--force`/`-f` or end the URI with `*`;
+Python: `force=True`). The Rust library functions (`delete_objects_under_literal_prefix` and the store methods) are
+unchanged; the check is in `s3-cli` and the Python `delete`. Updated in this repository: `scripts/test_delete_batch.sh`,
+`README.md`, `docs/CLI_GUIDE.md`, `docs/PYTHON_API_GUIDE.md`, `examples/python/{data_loader,parallel_operations,oplog_example}.py`,
+`python/tests/test_regex.py`, `python/tests/test_full_backend_azure_gcs.py`, `tests/test_python_delete_contract_212.py`, `tests/test_delete_contract_210_167.rs`.
+
 ### Fixed — Python `create_direct_filesystem_writer` now uses O_DIRECT (#311)
 
 The factory built its store with the default, buffered file system configuration, so the writer never

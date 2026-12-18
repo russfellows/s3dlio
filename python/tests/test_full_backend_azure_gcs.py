@@ -300,7 +300,7 @@ def test_azure_deleting_a_missing_blob_succeeds_and_recursive_delete_works(fake)
     s3dlio.delete(uri("never/existed.bin"))  # no error
     for i in range(3):
         s3dlio.put_bytes(uri(f"tree/o{i}.bin"), payload(100 + i, i))
-    s3dlio.delete(f"az://{ACCOUNT}/{CONTAINER}/tree/", recursive=True)
+    s3dlio.delete(f"az://{ACCOUNT}/{CONTAINER}/tree/", recursive=True, force=True)
     assert not [k for k in fake.blobs if "/tree/" in k], fake.blobs.keys()
     s3dlio.delete(
         f"az://{ACCOUNT}/{CONTAINER}/tree/", recursive=True

@@ -331,9 +331,10 @@ which is sent to that server):
 | `delete s3://bkt/foo/` | Sends ONE delete request for exactly the key `foo/` (a zero-byte "folder marker"). A trailing slash alone never means "recursive"; the output reminds you to use `-r`. |
 | either, object already missing | Success (exit 0), as with S3's own idempotent DELETE. Nothing is listed and nothing else is deleted. |
 | either, the delete request fails (403, 5xx, network) | Non-zero exit, `failed to delete <uri>: <cause>`. A failure is never read as "already absent". |
-| `delete -r s3://bkt/foo/` | Deletes the real objects whose key starts with `foo/`, nested ones included (`foo/a`, `foo/b/c`, and the marker `foo/` if present). Never `foobar`. |
-| `delete -r s3://bkt/foo` | Deletes the object `foo` and everything under `foo/`. **Never `foobar`, `foo.bak` or `foo2/x`** (the same rule as `ls`). |
-| `delete -r 's3://bkt/foo*'` | Explicit glob over the full key: `foo`, `foobar`, `foo.bak` (same directory level; not `foo/child`). `**` crosses `/`. A wildcard key ending in `/` is refused, nothing is deleted. |
+| `delete -r s3://bkt/foo/` (no `--force`, no `*`) | **Refused (#227)**: non-zero exit, nothing deleted, no prompt. The error shows both allowed forms. `-f` is the short form of `--force`; `-rf`, `-fr` and `-r -f` all work, like `rm -rf`. Without `-r`, `-f` changes nothing. |
+| `delete -rf s3://bkt/foo/` or `delete -r 's3://bkt/foo/*'` | Deletes the real objects whose key starts with `foo/`, nested ones included (`foo/a`, `foo/b/c`, and the marker `foo/` if present). Never `foobar`. |
+| `delete -rf s3://bkt/foo` | Deletes the object `foo` and everything under `foo/`. **Never `foobar`, `foo.bak` or `foo2/x`** (the same rule as `ls`). |
+| `delete -r 's3://bkt/foo*'` | Explicit glob over the full key: `foo`, `foobar`, `foo.bak` (with `-r` the `*` crosses `/`, like `**`: `foo/child` too). A wildcard key ending in `/` is refused, nothing is deleted. |
 
 How it works:
 
@@ -399,20 +400,20 @@ s3-cli delete s3://bucket/dir/file.txt
 s3-cli delete s3://bucket/dir/
 
 # Delete everything under the folder dir/
-s3-cli delete -r s3://bucket/temp-data/
+s3-cli delete -rf s3://bucket/temp-data/   # or: s3-cli delete -r 's3://bucket/temp-data/*'
 
 # Deletes the object "temp" and everything under temp/ -- NOT temp-data/..., temporary.txt, tempest/...
-s3-cli delete -r s3://bucket/temp
+s3-cli delete -rf s3://bucket/temp
 
 # Explicit wildcard: temp, temp-data, temporary.txt, tempest ... (same directory level; quote it)
-s3-cli delete -r 's3://bucket/temp*'
+s3-cli delete -r 's3://bucket/temp*'   # with -r the * crosses / (like **)
 
 
 # Delete only .log objects under a folder
-s3-cli delete -r s3://bucket/logs/ -p '\.log$'
+s3-cli delete -rf s3://bucket/logs/ -p '\.log$'
 
 # Same, against a specific server
-s3-cli delete -r s3://10.0.0.5:9000/bucket/logs/
+s3-cli delete -rf s3://10.0.0.5:9000/bucket/logs/
 ```
 
 **Migrating from earlier versions.** `delete s3://bkt/prefix/` (no `-r`) and

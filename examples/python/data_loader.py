@@ -252,7 +252,7 @@ def main():
         # =====================================================================
         if create_data:
             print("\n🧹 Cleaning up...")
-            s3dlio.delete(base_uri, recursive=True)
+            s3dlio.delete(base_uri, recursive=True, force=True)
             print("   Done")
         
         print("\n" + "=" * 60)

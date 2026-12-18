@@ -708,7 +708,7 @@ found = await s3dlio.exists_async("s3://bucket/key")
 
 ```python
 s3dlio.delete("s3://bucket/key")                       # exactly this object
-s3dlio.delete("s3://bucket/logs/2026/", recursive=True)  # every object whose key starts with "logs/2026/"
+s3dlio.delete("s3://bucket/logs/2026/", recursive=True, force=True)  # every object whose key starts with "logs/2026/"; recursive=True needs force=True or a "*" in the URI (#227)
 ```
 
 `delete(uri, recursive=False)` follows the same contract as `s3-cli delete` (issues #210, #167, #212):
@@ -727,6 +727,7 @@ s3dlio.delete("s3://bucket/logs/2026/", recursive=True)  # every object whose ke
 - **`/`, `*` and `?` are ordinary key characters.** `delete("s3://b/dir/")` deletes the object named
   `dir/` (a folder marker) and nothing under it; `delete("s3://b/a*")` deletes the key `a*`, not every
   key starting with `a`. A trailing slash never means "recursive".
+- **`delete(uri, recursive=True)` needs intent (#227): `force=True`, or a `*` in the URI** (`delete("s3://b/x/*", recursive=True)` deletes everything below `x/`, at any depth; with `recursive=True` a `*` crosses `/`, like `**`). Without either, `RuntimeError` is raised and nothing is deleted; there is never a prompt. Without `recursive`, nothing changes.
 - **`delete(uri, recursive=True)` deletes the real objects the `s3://` URI selects (#213).** The
   listing uses no delimiter and only objects are deleted (never a synthetic "directory" entry).
   `recursive=True` on `s3://b/foo` removes the object `foo` and everything under `foo/`, and NEVER
@@ -768,7 +769,7 @@ await s3dlio.mkdir_async("s3://bucket/prefix/")
 success). On `s3://`, `az://` and `gs://` `mkdir()` **does nothing**: an object store has no
 directories, a prefix exists as soon as an object is written under it, so there is nothing to
 create. The URI is checked, no request is sent and no marker object is written. To remove the
-objects under a prefix use `s3dlio.delete(uri, recursive=True)`. `mkdir` is never recorded in
+objects under a prefix use `s3dlio.delete(uri, recursive=True, force=True)` (or `recursive=True` with a `*` in the URI). `mkdir` is never recorded in
 the op-log.
 
 ---

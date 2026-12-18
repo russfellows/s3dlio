@@ -421,7 +421,7 @@ s3-cli ls -rc gs://bucket/data/ -p '.*\.npz$'
 #         Total objects: 142,610 (10.0s, rate: 14,261 objects/s)
 
 # Delete only matching files
-s3-cli delete -r s3://bucket/logs/ -p '.*\.log$'
+s3-cli delete -rf s3://bucket/logs/ -p '.*\.log$'
 ```
 
 See **[CLI Guide](docs/CLI_GUIDE.md)** for complete command reference and pattern syntax.
