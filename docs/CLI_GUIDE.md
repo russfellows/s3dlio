@@ -81,7 +81,7 @@ s3-cli download s3://bucket/prefix/ ./local-dir/
 s3-cli stat s3://bucket/my-file.txt
 
 # Delete objects
-s3-cli delete s3://bucket/prefix/ -r
+s3-cli delete s3://bucket/prefix/ -rf
 ```
 
 ---

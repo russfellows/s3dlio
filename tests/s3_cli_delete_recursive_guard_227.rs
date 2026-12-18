@@ -265,3 +265,55 @@ fn non_recursive_plain_name_is_unchanged_and_f_alone_is_harmless() {
     deletes(&["delete", "s3://bucket/top.txt"], &["top.txt"]);
     deletes(&["delete", "-f", "s3://bucket/top.txt"], &["top.txt"]);
 }
+
+// ---- file:// and direct:// on a real local directory (no server involved) ----
+
+fn local_tree(tag: &str) -> std::path::PathBuf {
+    let d = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("del227-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(d.join("sub")).unwrap();
+    std::fs::write(d.join("f1"), b"1").unwrap();
+    std::fs::write(d.join("sub").join("g"), b"3").unwrap();
+    d
+}
+
+fn run_local(args: &[&str]) -> bool {
+    Command::new(env!("CARGO_BIN_EXE_s3-cli"))
+        .args(args)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap()
+        .status
+        .success()
+}
+
+fn files_left(d: &std::path::Path) -> usize {
+    [d.join("f1"), d.join("sub").join("g")]
+        .iter()
+        .filter(|p| p.exists())
+        .count()
+}
+
+#[test]
+fn local_schemes_refuse_without_intent_and_allow_force_or_star() {
+    for scheme in ["file", "direct"] {
+        let d = local_tree(scheme);
+        let u = format!("{scheme}://{}/", d.display());
+        assert!(!run_local(&["delete", "-r", &u]), "{u} must be refused");
+        assert_eq!(files_left(&d), 2, "refused delete removed files");
+        for args in [vec!["-rf"], vec!["-fr"], vec!["-r", "--force"]] {
+            let d = local_tree(scheme);
+            let u = format!("{scheme}://{}/", d.display());
+            let mut a = vec!["delete"];
+            a.extend(args.iter());
+            a.push(&u);
+            assert!(run_local(&a), "{a:?}");
+            assert_eq!(files_left(&d), 0, "{a:?}");
+        }
+        let d = local_tree(scheme);
+        let star = format!("{scheme}://{}/*", d.display());
+        assert!(run_local(&["delete", "-r", &star]));
+        assert_eq!(files_left(&d), 0, "/* must delete nested files too");
+    }
+}

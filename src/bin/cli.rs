@@ -206,8 +206,8 @@ enum Command {
     /// With -r on s3://, `delete -r s3://bkt/foo/` deletes every object under `foo/`, nested ones
     /// included. `delete -r s3://bkt/foo` deletes the object `foo` and everything under `foo/` and
     /// NEVER `foobar` or `foo.bak`: a name selects only itself. `*` makes an explicit glob over the full
-    /// key (`*` stays in one directory level, `**` crosses `/`): `delete -r 's3://bkt/foo*'` deletes
-    /// `foo`, `foo.bak` and `foobar`. A wildcard key ending in `/` is refused and nothing is deleted.
+    /// key (without -r a `*` stays in one directory level; with -r it crosses `/`, like `**`):
+    /// `delete -r 's3://bkt/foo*'` deletes `foo`, `foo.bak`, `foobar` and `foo/x`. A wildcard key ending in `/` is refused and nothing is deleted.
     ///
     /// **`-r` needs intent (#227).** `delete -r s3://bkt/foo/` is refused (nothing is deleted, no
     /// prompt): add `--force` (`-f`), or end the URI with `*`. `delete -rf s3://bkt/foo/` and
