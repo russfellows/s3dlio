@@ -160,7 +160,7 @@ def cleanup_test_data(base_uri: str):
     print("\n🧹 Cleaning up remaining test data...")
     try:
         # This delete operation is also logged!
-        s3dlio.delete(base_uri, recursive=True)
+        s3dlio.delete(base_uri, recursive=True, force=True)
         print("     Done")
     except Exception as e:
         print(f"     Warning: cleanup failed: {e}")

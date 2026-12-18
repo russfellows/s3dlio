@@ -864,8 +864,12 @@ pub(crate) fn resolve_list_buckets_params(
         "us-east-1".to_string()
     };
 
+    // Same parser as the client builders (issue #315); an invalid value is
+    // reported by the client builder, so here it only counts as "not path".
     let use_path_style = addressing_style_env
-        .map(|v| v.to_lowercase() == "path")
+        .filter(|v| !v.trim().is_empty())
+        .and_then(|v| crate::s3_client::parse_addressing_style(Some(v)).ok())
+        .map(|s| s.force_path_style())
         .unwrap_or(false);
 
     debug!(

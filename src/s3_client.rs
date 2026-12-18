@@ -691,6 +691,151 @@ fn get_operation_timeout() -> Duration {
 }
 
 // -----------------------------------------------------------------------------
+// Addressing style (issue #315)
+// -----------------------------------------------------------------------------
+
+/// Name of the variable that selects how the bucket is put in a request.
+pub const ENV_ADDRESSING_STYLE: &str = "AWS_S3_ADDRESSING_STYLE";
+
+/// How the bucket name is put in an S3 request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AddressingStyle {
+    /// `http://endpoint/bucket/key` (the default).
+    Path,
+    /// `http://bucket.endpoint/key`. The SDK falls back to path style for IP
+    /// address endpoints and for bucket names that cannot be a host name.
+    Virtual,
+    /// Same request shape as `Virtual`: virtual-hosted where the SDK can.
+    Auto,
+}
+
+impl AddressingStyle {
+    /// Whether the SDK must be told to force path style.
+    pub fn force_path_style(self) -> bool {
+        self == AddressingStyle::Path
+    }
+    pub fn as_str(self) -> &'static str {
+        match self {
+            AddressingStyle::Path => "path",
+            AddressingStyle::Virtual => "virtual",
+            AddressingStyle::Auto => "auto",
+        }
+    }
+}
+
+/// Parse a value of `AWS_S3_ADDRESSING_STYLE`: `path`, `virtual` or `auto`,
+/// case-insensitive and trimmed. `None` or empty means `path`.
+pub fn parse_addressing_style(value: Option<&str>) -> Result<AddressingStyle> {
+    let v = value.map(str::trim).unwrap_or("");
+    match v.to_ascii_lowercase().as_str() {
+        "" | "path" => Ok(AddressingStyle::Path),
+        "virtual" => Ok(AddressingStyle::Virtual),
+        "auto" => Ok(AddressingStyle::Auto),
+        _ => Err(anyhow::anyhow!(
+            "invalid {ENV_ADDRESSING_STYLE} value {v:?}: accepted values are \"path\", \"virtual\" and \"auto\""
+        )),
+    }
+}
+
+/// The addressing style the process environment selects.
+pub fn addressing_style_from_env() -> Result<AddressingStyle> {
+    crate::dotenv::apply();
+    parse_addressing_style(env::var(ENV_ADDRESSING_STYLE).ok().as_deref())
+}
+
+/// True when the host part of `endpoint` is an IP address literal.
+fn endpoint_host_is_ip(endpoint: &str) -> bool {
+    let rest = endpoint.split("://").nth(1).unwrap_or(endpoint);
+    let auth = rest.split('/').next().unwrap_or("");
+    let auth = auth.rsplit('@').next().unwrap_or("");
+    let host = if let Some(b) = auth.strip_prefix('[') {
+        b.split(']').next().unwrap_or("")
+    } else {
+        auth.split(':').next().unwrap_or("")
+    };
+    host.parse::<std::net::IpAddr>().is_ok()
+}
+
+/// Warn once per process: `virtual` with an IP-address endpoint cannot put the
+/// bucket in the host name, so the SDK sends path-style requests.
+fn warn_if_virtual_on_ip_endpoint(style: AddressingStyle, endpoint: Option<&str>) {
+    static WARNED: std::sync::Once = std::sync::Once::new();
+    if style == AddressingStyle::Virtual && endpoint.is_some_and(endpoint_host_is_ip) {
+        WARNED.call_once(|| {
+            tracing::warn!(
+                "{ENV_ADDRESSING_STYLE}=virtual with an IP-address endpoint ({}): the bucket cannot be a host name, so path-style requests are used",
+                endpoint.unwrap_or("")
+            );
+        });
+    }
+}
+
+#[cfg(test)]
+mod addressing_style_tests {
+    use super::*;
+
+    #[test]
+    fn parses_accepted_values() {
+        assert_eq!(parse_addressing_style(None).unwrap(), AddressingStyle::Path);
+        assert_eq!(
+            parse_addressing_style(Some("")).unwrap(),
+            AddressingStyle::Path
+        );
+        assert_eq!(
+            parse_addressing_style(Some("  ")).unwrap(),
+            AddressingStyle::Path
+        );
+        assert_eq!(
+            parse_addressing_style(Some("path")).unwrap(),
+            AddressingStyle::Path
+        );
+        assert_eq!(
+            parse_addressing_style(Some(" PATH ")).unwrap(),
+            AddressingStyle::Path
+        );
+        assert_eq!(
+            parse_addressing_style(Some("Virtual")).unwrap(),
+            AddressingStyle::Virtual
+        );
+        assert_eq!(
+            parse_addressing_style(Some("AUTO")).unwrap(),
+            AddressingStyle::Auto
+        );
+    }
+
+    #[test]
+    fn force_path_style_only_for_path() {
+        assert!(AddressingStyle::Path.force_path_style());
+        assert!(!AddressingStyle::Virtual.force_path_style());
+        assert!(!AddressingStyle::Auto.force_path_style());
+    }
+
+    #[test]
+    fn rejects_other_values_with_a_clear_message() {
+        let e = parse_addressing_style(Some("bogus"))
+            .unwrap_err()
+            .to_string();
+        for n in [
+            "AWS_S3_ADDRESSING_STYLE",
+            "bogus",
+            "path",
+            "virtual",
+            "auto",
+        ] {
+            assert!(e.contains(n), "{e}");
+        }
+    }
+
+    #[test]
+    fn detects_ip_endpoints() {
+        assert!(endpoint_host_is_ip("http://127.0.0.1:9000"));
+        assert!(endpoint_host_is_ip("https://[::1]:9000/x"));
+        assert!(!endpoint_host_is_ip("http://localhost:9000"));
+        assert!(!endpoint_host_is_ip("https://s3.example.com"));
+    }
+}
+
+// -----------------------------------------------------------------------------
 // Client factory (built on the global runtime)
 // -----------------------------------------------------------------------------
 
@@ -792,15 +937,14 @@ pub async fn aws_s3_client_async() -> Result<Client> {
 
             let cfg = config_builder.load().await;
 
-            // =========================================================================
-            // FORCE PATH-STYLE ADDRESSING (added 2025-12-03)
-            // Required for S3-compatible services (MinIO, Ceph, etc.)
-            // Virtual-hosted style (bucket.endpoint) doesn't work with custom endpoints.
-            // Path-style (endpoint/bucket) is the standard for S3-compatible services.
-            // To revert: replace this block with just `Client::new(&cfg)`
-            // =========================================================================
+            // Addressing style (issue #315). Path style is the default, as the
+            // S3-compatible services s3dlio is mostly used with expect it. Set
+            // AWS_S3_ADDRESSING_STYLE=virtual (or auto) for services that accept
+            // only virtual-hosted requests; an invalid value is an error here.
+            let style = addressing_style_from_env()?;
+            warn_if_virtual_on_ip_endpoint(style, s3_endpoint_url_from_env().as_deref());
             let s3_config = aws_sdk_s3::config::Builder::from(&cfg)
-                .force_path_style(true)
+                .force_path_style(style.force_path_style())
                 // Disable automatic CRC checksum on PUT and validation on GET.
                 // AWS SDK v2026+ defaults to CRC64-NVME on all requests, which
                 // breaks S3-compatible servers (s3-ultra, MinIO older builds, etc.)
@@ -808,7 +952,8 @@ pub async fn aws_s3_client_async() -> Result<Client> {
                 .request_checksum_calculation(aws_sdk_s3::config::RequestChecksumCalculation::WhenRequired)
                 .response_checksum_validation(aws_sdk_s3::config::ResponseChecksumValidation::WhenRequired)
                 .build();
-            info!("S3 client ready (path-style: forced, endpoint: {})",
+            info!("S3 client ready (addressing style: {}, endpoint: {})",
+                style.as_str(),
                 s3_endpoint_url_from_env().as_deref().unwrap_or("AWS default"));
             Ok::<_, anyhow::Error>(Client::from_conf(s3_config))
         })
@@ -894,14 +1039,17 @@ pub async fn create_s3_client_for_endpoint(
         .load()
         .await;
 
+    let style = addressing_style_from_env()?;
+    warn_if_virtual_on_ip_endpoint(style, Some(endpoint_url));
     let s3_config = aws_sdk_s3::config::Builder::from(&cfg)
-        .force_path_style(true)
+        .force_path_style(style.force_path_style())
         .request_checksum_calculation(aws_sdk_s3::config::RequestChecksumCalculation::WhenRequired)
         .response_checksum_validation(aws_sdk_s3::config::ResponseChecksumValidation::WhenRequired)
         .build();
 
     info!(
-        "Per-endpoint S3 client ready (path-style: forced, endpoint: {})",
+        "Per-endpoint S3 client ready (addressing style: {}, endpoint: {})",
+        style.as_str(),
         endpoint_url
     );
     Ok(Client::from_conf(s3_config))

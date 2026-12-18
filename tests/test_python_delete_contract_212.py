@@ -282,7 +282,7 @@ CHILD = """
     import json
     uri, recursive = sys.argv[1], sys.argv[2] == "1"
     try:
-        value = s3dlio.delete(uri, recursive=recursive)
+        value = s3dlio.delete(uri, recursive=recursive, force=recursive)
         out = {"returned": repr(value)}
     except BaseException as e:
         out = {"exc": type(e).__name__, "mro": [c.__name__ for c in type(e).__mro__], "msg": str(e)}
@@ -419,9 +419,7 @@ def test_delete_403_raises_runtime_error_naming_the_key_and_is_never_read_as_abs
 @pytest.mark.parametrize(
     "key,seed",
     [
-        ("a*", ["a*", "ab", "axb", "a/b"]),
         ("a?b", ["a?b", "axb", "ayb"]),
-        ("p*/", ["p*/", "p*/x", "pq/x"]),
     ],
 )
 def test_star_and_question_mark_are_literal_key_characters(mock_factory, key, seed):
@@ -432,7 +430,15 @@ def test_star_and_question_mark_are_literal_key_characters(mock_factory, key, se
     assert_one_delete_no_lookup(m, out, key)
 
 
-@pytest.mark.parametrize("key", ["a*", "a?b"])
+def test_star_without_recursive_is_a_one_level_glob(mock_factory):
+    """#227: without recursive a `*` selects one directory level; nested keys stay."""
+    m = mock_factory(["d/a", "d/sub/b", "d2/z"])
+    out = call_delete(m, "s3://bkt/d/*")
+    assert_returned(out, m)
+    assert m.keys == {"d/sub/b", "d2/z"}, ctx(m, out)
+
+
+@pytest.mark.parametrize("key", ["a?b"])
 def test_star_and_question_mark_missing_object_is_one_literal_delete_not_a_glob(mock_factory, key):
     seed = ["ab", "axb", "a/b"]
     m = mock_factory(seed)
@@ -500,10 +506,10 @@ def test_recursive_delete_of_a_directory_name_does_not_cross_into_dl2(mock_facto
 @pytest.mark.parametrize(
     "key,seed,survivors,sent",
     [
-        # `*` stays inside one directory level
+        # with recursive=True a `*` crosses `/` (#227): everything below, at any depth
         ("file.txt*", ["file.txt", "file.txt.bak", "file.txt2", "file.txt.d/x", "file.tx"],
-         {"file.txt.d/x", "file.tx"}, ["file.txt", "file.txt.bak", "file.txt2"]),
-        ("d/*", ["d/*", "d/*/x", "d/y", "d2/z"], {"d/*/x", "d2/z"}, ["d/*", "d/y"]),
+         {"file.tx"}, ["file.txt", "file.txt.bak", "file.txt2", "file.txt.d/x"]),
+        ("d/*", ["d/*", "d/*/x", "d/y", "d2/z"], {"d2/z"}, ["d/*", "d/*/x", "d/y"]),
         # `**` crosses '/'
         ("d/**", ["d/*", "d/*/x", "d/y", "d2/z"], {"d2/z"}, ["d/*", "d/*/x", "d/y"]),
         ("d/**.npz", ["d/a.npz", "d/s/b.npz", "d/c.txt"], {"d/c.txt"}, ["d/a.npz", "d/s/b.npz"]),
@@ -609,7 +615,7 @@ def test_recursive_sends_one_list_then_one_single_key_delete_per_selected_object
 RECURSIVE_OPLOG_CHILD = """
     oplog = sys.argv[1]
     s3dlio.init_op_log(oplog)
-    s3dlio.delete("s3://bkt/foo/", recursive=True)
+    s3dlio.delete("s3://bkt/foo/", recursive=True, force=True)
     s3dlio.finalize_op_log()
 """
 

@@ -101,7 +101,7 @@ def main():
                   f"{format_ops(num_objects, elapsed)}")
             
             # Cleanup this test
-            s3dlio.delete(test_prefix, recursive=True)
+            s3dlio.delete(test_prefix, recursive=True, force=True)
         
         # =====================================================================
         # Test 2: Parallel GET with varying concurrency
@@ -138,7 +138,7 @@ def main():
                   f"{format_ops(len(results), elapsed)}")
         
         # Cleanup
-        s3dlio.delete(test_prefix, recursive=True)
+        s3dlio.delete(test_prefix, recursive=True, force=True)
         
         # =====================================================================
         # Test 3: Mixed workload (interleaved reads and writes)
@@ -184,7 +184,7 @@ def main():
         print(f"  Combined: {format_throughput(total_put_bytes + total_get_bytes, elapsed)}")
         
         # Cleanup
-        s3dlio.delete(test_prefix, recursive=True)
+        s3dlio.delete(test_prefix, recursive=True, force=True)
         
         # =====================================================================
         # Summary

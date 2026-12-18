@@ -1114,3 +1114,105 @@ mod tests {
         assert_eq!(f.keys(), set(&["foobar"]));
     }
 }
+
+/// True for an `s3://` URI whose key part contains a `*`: a wildcard selection, not an exact name
+/// (#227). Other schemes have no glob listing yet (#220), so a plain delete there stays exact.
+pub fn has_wildcard(uri: &str) -> bool {
+    uri.strip_prefix("s3://")
+        .is_some_and(|rest| rest.contains('*'))
+}
+
+/// The intent check and rewrite for a recursive delete, used by `s3-cli delete -r` and Python
+/// `delete(..., recursive=True)` (issue #227). The delete functions above are unchanged.
+///
+/// A recursive delete must show intent: `force`, or a `*` in the URI. Otherwise this is an error
+/// and nothing may be sent. With `-r`, `*` crosses `/`: a trailing `/*` selects everything below
+/// that directory, and for `s3://` any other lone `*` becomes `**`. Never prompts.
+pub fn prepare_recursive_delete(uri: &str, force: bool) -> Result<String> {
+    let (scheme, rest) = uri.split_once("://").unwrap_or(("", uri));
+    if !rest.contains('*') {
+        if force {
+            return Ok(uri.to_string());
+        }
+        let star = if uri.ends_with('/') {
+            format!("{uri}*")
+        } else {
+            format!("{uri}/*")
+        };
+        anyhow::bail!(
+            "refused: a recursive delete of {uri} removes everything below it, at any depth, and \
+             nothing was deleted. To go ahead, add --force (-f; Python: force=True): \
+             `delete -r --force {uri}`, or end the URI with a `*`: `delete -r '{star}'`"
+        );
+    }
+    if let Some(dir) = uri.strip_suffix('*') {
+        if dir.ends_with('/') && !dir.contains('*') {
+            return Ok(dir.to_string());
+        }
+    }
+    if scheme == "s3" {
+        let mut out = String::with_capacity(uri.len() + 2);
+        let mut chars = uri.chars().peekable();
+        while let Some(c) = chars.next() {
+            if c == '*' && chars.peek() != Some(&'*') && !out.ends_with('*') {
+                out.push_str("**");
+            } else {
+                out.push(c);
+            }
+        }
+        return Ok(out);
+    }
+    Ok(uri.to_string())
+}
+
+#[cfg(test)]
+mod recursive_delete_intent_tests {
+    use super::prepare_recursive_delete as p;
+
+    #[test]
+    fn refused_without_force_or_star_for_every_scheme() {
+        for u in [
+            "s3://b/",
+            "s3://b",
+            "s3://b/f/",
+            "gs://b/f/",
+            "az://a/c/f/",
+            "file:///d/",
+            "direct:///d/",
+            "file:///",
+        ] {
+            let e = p(u, false).unwrap_err().to_string();
+            assert!(
+                e.contains("--force") && e.contains(&format!("'{}", u.trim_end_matches('/'))),
+                "{e}"
+            );
+            assert!(e.contains("/*'"), "{e}");
+        }
+    }
+
+    #[test]
+    fn force_leaves_the_uri_alone() {
+        assert_eq!(p("s3://b/f/", true).unwrap(), "s3://b/f/");
+        assert_eq!(p("file:///d/", true).unwrap(), "file:///d/");
+    }
+
+    #[test]
+    fn trailing_star_means_the_directory_everywhere() {
+        for (u, want) in [
+            ("s3://b/*", "s3://b/"),
+            ("s3://b/f/*", "s3://b/f/"),
+            ("gs://b/f/*", "gs://b/f/"),
+            ("az://a/c/f/*", "az://a/c/f/"),
+            ("file:///d/*", "file:///d/"),
+            ("direct:///d/*", "direct:///d/"),
+        ] {
+            assert_eq!(p(u, false).unwrap(), want);
+        }
+    }
+
+    #[test]
+    fn other_s3_globs_cross_directory_levels() {
+        assert_eq!(p("s3://b/logs/app*", false).unwrap(), "s3://b/logs/app**");
+        assert_eq!(p("s3://b/f/**", false).unwrap(), "s3://b/f/**");
+    }
+}

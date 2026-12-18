@@ -67,7 +67,7 @@ def cleanup():
     """Best-effort delete of the test objects, then assert nothing remains."""
     print("\n--- Cleaning up test files... ---")
     with contextlib.suppress(Exception):  # best-effort; the check below is the verdict
-        s3dlio.delete(S3_URI_PREFIX, recursive=True)
+        s3dlio.delete(S3_URI_PREFIX, recursive=True, force=True)
 
     remaining_files = s3dlio.list(S3_URI_PREFIX, recursive=True)
     assert len(remaining_files) == 0, (

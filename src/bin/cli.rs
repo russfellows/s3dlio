@@ -206,8 +206,14 @@ enum Command {
     /// With -r on s3://, `delete -r s3://bkt/foo/` deletes every object under `foo/`, nested ones
     /// included. `delete -r s3://bkt/foo` deletes the object `foo` and everything under `foo/` and
     /// NEVER `foobar` or `foo.bak`: a name selects only itself. `*` makes an explicit glob over the full
-    /// key (`*` stays in one directory level, `**` crosses `/`): `delete -r 's3://bkt/foo*'` deletes
-    /// `foo`, `foo.bak` and `foobar`. A wildcard key ending in `/` is refused and nothing is deleted.
+    /// key (without -r a `*` stays in one directory level; with -r it crosses `/`, like `**`):
+    /// `delete -r 's3://bkt/foo*'` deletes `foo`, `foo.bak`, `foobar` and `foo/x`. A wildcard key ending in `/` is refused and nothing is deleted.
+    ///
+    /// **`-r` needs intent (#227).** `delete -r s3://bkt/foo/` is refused (nothing is deleted, no
+    /// prompt): add `--force` (`-f`), or end the URI with `*`. `delete -rf s3://bkt/foo/` and
+    /// `delete -r 's3://bkt/foo/*'` both delete everything below `foo/`, at any depth; with `-r` a
+    /// `*` crosses `/` (like `**`). Without `-r`, nothing changes. Quote the `*` so a shell does
+    /// not expand it.
     #[clap(visible_alias = "rm")]
     Delete {
         /// S3 URI of the exact object, or with -r the selection: a name (the object and its `name/`
@@ -222,6 +228,11 @@ enum Command {
         /// Delete every object the URI selects (listed recursively).
         #[clap(short, long)]
         recursive: bool,
+
+        /// Allow `-r` without a `*` in the URI (like `rm -rf`): `delete -rf s3://b/x/`.
+        /// Without `-r` it changes nothing.
+        #[clap(short = 'f', long)]
+        force: bool,
 
         /// Regex (client-side) that narrows the -r selection; matched against each
         /// listed object URI. Only valid together with -r.
@@ -947,13 +958,14 @@ async fn async_main() -> Result<()> {
             uri,
             jobs,
             recursive,
+            force,
             pattern,
         } => {
             // Check AWS credentials for S3 URIs
             if requires_aws_credentials(&uri) {
                 check_aws_credentials()?;
             }
-            delete_cmd(&uri, jobs, recursive, pattern.as_deref()).await?
+            delete_cmd(&uri, jobs, recursive, force, pattern.as_deref()).await?
         }
 
         Command::Upload {
@@ -2058,7 +2070,13 @@ async fn get_cmd(
 ///
 /// This is an intentional compatibility change from the earlier implicit
 /// expansion (prefix without `-r`, parent-listing fallback).
-async fn delete_cmd(uri: &str, _jobs: usize, recursive: bool, pattern: Option<&str>) -> Result<()> {
+async fn delete_cmd(
+    uri: &str,
+    _jobs: usize,
+    recursive: bool,
+    force: bool,
+    pattern: Option<&str>,
+) -> Result<()> {
     use regex::Regex;
     use s3dlio::object_store::store_for_uri_with_logger;
 
@@ -2068,6 +2086,13 @@ async fn delete_cmd(uri: &str, _jobs: usize, recursive: bool, pattern: Option<&s
              delete the one object {uri}"
         );
     }
+    // A recursive delete must show intent (--force or a `*`); never a prompt (#227).
+    let target = if recursive {
+        s3dlio::delete_contract::prepare_recursive_delete(uri, force)?
+    } else {
+        uri.to_string()
+    };
+    let uri = target.as_str();
     // Validate the pattern before anything is sent.
     let re = pattern
         .map(|pat| Regex::new(pat).with_context(|| format!("Invalid regex pattern: '{pat}'")))
@@ -2079,6 +2104,9 @@ async fn delete_cmd(uri: &str, _jobs: usize, recursive: bool, pattern: Option<&s
     if recursive {
         let filter = pattern.zip(re.as_ref());
         delete_prefix_objects(store.as_ref(), uri, filter).await
+    } else if s3dlio::delete_contract::has_wildcard(uri) {
+        // Without -r a `*` selects one directory level, no --force needed (#227).
+        delete_prefix_objects(store.as_ref(), uri, None).await
     } else {
         delete_exact_object(store.as_ref(), uri).await
     }

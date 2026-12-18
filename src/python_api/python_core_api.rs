@@ -3104,6 +3104,11 @@ pub fn get_many(
 /// a backend without a literal-prefix listing, ``recursive=True`` requires a
 /// URI ending in ``/`` (otherwise ``RuntimeError``, nothing deleted).
 ///
+/// **``recursive=True`` needs intent (issue #227):** ``force=True`` or a ``*`` in the URI, otherwise
+/// ``RuntimeError`` is raised and nothing is deleted (never a prompt). ``delete("s3://b/x/*",
+/// recursive=True)`` deletes everything below ``x/`` at any depth: with ``recursive=True`` a ``*``
+/// crosses ``/`` like ``**``. Without ``recursive`` nothing changes.
+///
 /// ``recursive=True`` needs list permission in addition to delete. This
 /// replaced an earlier implicit expansion of a trailing ``/``, ``*`` or ``?``
 /// (issue #212).
@@ -3112,8 +3117,14 @@ pub fn get_many(
 ///     RuntimeError: any failure. For ``recursive=True``, nothing is deleted
 ///         when the first listing page fails.
 #[pyfunction]
-#[pyo3(signature = (uri, recursive = false))]
-pub fn delete(py: Python<'_>, uri: &str, recursive: bool) -> PyResult<()> {
+#[pyo3(signature = (uri, recursive = false, force = false))]
+pub fn delete(py: Python<'_>, uri: &str, recursive: bool, force: bool) -> PyResult<()> {
+    // A recursive delete must show intent: force=True or a `*` in the URI (#227).
+    let uri = &if recursive {
+        crate::delete_contract::prepare_recursive_delete(uri, force).map_err(py_err)?
+    } else {
+        uri.to_string()
+    };
     // Use universal ObjectStore API for deletion (with op-log support)
     let uri_owned = uri.to_owned();
     py.detach(|| {
@@ -3132,6 +3143,17 @@ pub fn delete(py: Python<'_>, uri: &str, recursive: bool) -> PyResult<()> {
                     // One DELETE per object (as before #212): the op-log
                     // records LIST + one DELETE row per object. Batching is
                     // deferred.
+                    crate::delete_contract::DeleteMode::PerObject,
+                    None,
+                )
+                .await
+                .into_result(&uri_owned, None)
+            } else if crate::delete_contract::has_wildcard(&uri_owned) {
+                // Without recursive a `*` selects one directory level (#227).
+                crate::delete_contract::delete_objects_under_literal_prefix(
+                    store.as_ref(),
+                    &uri_owned,
+                    None,
                     crate::delete_contract::DeleteMode::PerObject,
                     None,
                 )
@@ -4062,7 +4084,7 @@ pub fn create_direct_filesystem_writer(
 
     py.detach(|| {
         submit_io(async move {
-            let store = ConfigurableFileSystemObjectStore::new(Default::default());
+            let store = ConfigurableFileSystemObjectStore::with_direct_io();
             let writer = store
                 .create_writer(&uri, opts)
                 .await

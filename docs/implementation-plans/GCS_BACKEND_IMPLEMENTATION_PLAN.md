@@ -308,7 +308,7 @@ s3-cli copy gs://source/ az://container/dest/ --recursive
 s3-cli list gs://my-bucket/prefix/
 
 # Delete GCS objects
-s3-cli delete gs://my-bucket/old-data/ --recursive
+s3-cli delete gs://my-bucket/old-data/ --recursive --force
 ```
 
 ## 6. Testing Strategy

@@ -1,5 +1,75 @@
 # s3dlio Changelog
 
+## Version 0.10.4 — 2026-12-18 — Bug fixes and safeguards: `AWS_S3_ADDRESSING_STYLE` applies to every S3 request (#315); a recursive delete needs `--force` or a `*` (#227, behavior change); Python `create_direct_filesystem_writer` uses O_DIRECT (#311)
+
+### Fixed — `AWS_S3_ADDRESSING_STYLE` now applies to every S3 request (#315)
+
+Both S3 client builders (the process-wide client and the per-endpoint client) forced path-style
+addressing, so `AWS_S3_ADDRESSING_STYLE` was honoured only when listing buckets. Some S3-compatible
+services accept only virtual-hosted requests and could not be used at all. Now one shared parser
+reads the variable for both builders and for `list_buckets`:
+
+- `path` (also unset or empty): `http://endpoint/bucket/key`, exactly as before.
+- `virtual` or `auto` (case-insensitive, trimmed): `http://bucket.endpoint/key`, where the AWS SDK can
+  put the bucket in the host name. For an IP-address endpoint, or a bucket name that cannot be a host
+  name, the SDK sends path-style requests; `virtual` with an IP-address endpoint logs one warning.
+- Any other value is an error naming the variable, the value and the accepted values, returned by
+  the first S3 operation.
+- The style in use is logged at info level when a client is built.
+
+**Behavior change:** anyone who already sets `AWS_S3_ADDRESSING_STYLE=virtual` (or `auto`) will now see
+it take effect for all object requests. A per-endpoint override of the style is not supported; both
+builders follow the variable.
+### Changed (behavior change) — a recursive delete needs `--force` or a `*` (#227)
+
+`s3-cli delete -r s3://bucket/` (or `delete -r s3://bucket/folder/`) used to delete every object below it with
+no safeguard, so a typo that dropped the key part could empty a bucket. Now **every recursive delete must show
+intent**, or it is refused at once (non-zero exit, no delete request sent, never a prompt, standard input is not read):
+
+- `--force` (short `-f`; `-rf`, `-fr` and `-r -f` all work, like `rm -rf`): `delete -rf s3://bucket/folder/`.
+  Without `-r`, `-f` changes nothing.
+- or a `*` in the URI: `delete -r 's3://bucket/folder/*'` (quote it, a shell may expand it).
+- The error shows both forms for the exact URI typed. A bucket root follows the same rule.
+- Python: `delete(uri, recursive=True)` needs `force=True` or a `*`, else `RuntimeError`; new keyword `force=False`.
+- Same rule for `s3://`, `gs://`, `az://`, `file://` and `direct://`. A delete without `-r` is unchanged.
+
+**Second behavior change:** with `-r`, a `*` now crosses directory levels, like `**` (`delete -r 's3://b/logs/app*'`
+selects every key starting with `logs/app`, at any depth; `delete -r 's3://b/x/*'` is everything below `x/`). `**` works
+as before. Without `-r` nothing changes (a plain `delete 's3://b/x/*'` still sends one request for that exact key).
+
+**Third change, without `-r`:** a `*` in a plain `delete` is now a one-level glob (only the objects directly in that
+folder, nested ones stay; no `--force` needed), using the same selection code as `-r`. Before, the whole URI was one
+exact key, so `delete s3://b/x/*` sent one request for a key literally named `x/*`. A URI without `*` is unchanged. Only `s3://` has glob listing (#220): on other schemes a plain `delete` stays an exact name.
+A key that contains a literal `*` can no longer be deleted by name with `delete`: the `*` is always a wildcard, and
+there is no escape for it (same as for `list`); deleting it needs the library or another tool.
+
+**All scripts and programs that use a recursive delete need this change** (add `--force`/`-f` or end the URI with `*`;
+Python: `force=True`). The Rust library functions (`delete_objects_under_literal_prefix` and the store methods) are
+unchanged; the check is in `s3-cli` and the Python `delete`. Updated in this repository: `scripts/test_delete_batch.sh`,
+`README.md`, `docs/CLI_GUIDE.md`, `docs/PYTHON_API_GUIDE.md`, `examples/python/{data_loader,parallel_operations,oplog_example}.py`,
+`python/tests/test_regex.py`, `python/tests/test_full_backend_azure_gcs.py`, `tests/test_python_delete_contract_212.py`, `tests/test_delete_contract_210_167.rs`.
+
+### Fixed — Python `create_direct_filesystem_writer` now uses O_DIRECT (#311)
+
+The factory built its store with the default, buffered file system configuration, so the writer never
+opened its file with `O_DIRECT` and every byte went through the page cache, even for a `direct://` URI.
+It now uses the same O_DIRECT path as the rest of `direct://` (padded tail, one `fsync` after the
+truncate). Found and fixed by [htazq](https://github.com/htazq) in
+[htazq/s3dlio@a6131cb](https://github.com/htazq/s3dlio/commit/a6131cb); thank you.
+
+**Behavior change:** on a file system that refuses O_DIRECT (some tmpfs, FUSE and network file systems)
+the writer now fails when it opens the file (EINVAL), instead of silently writing through the page
+cache. A `file://` URI given to this factory is also opened with O_DIRECT, because the factory is the
+direct writer. `create_filesystem_writer` is unchanged (buffered). New test:
+`python/tests/test_direct_filesystem_writer_odirect.py`, run in CI.
+
+
+### Validation
+
+- Rust: `cargo fmt --check`; clippy as CI runs it (`--no-default-features --features arrow-backend --offline -- -D warnings`); the full default-feature test run (2067 passed, 0 failed, 60 ignored).
+- Python 3.12, wheel built as CI builds it (`extension-module,backend-azure,test-hooks`): every Python step of CI passed (Azure backend, op-log, get_into/O_DIRECT/delete guard, exit with daemon threads, multipart abort at exit, fork safety), plus `tests/test_python_delete_contract_212.py`.
+- A wire check of `s3-cli stat` against a local server: unset gives `HEAD /testbucket/dir/key.bin` with Host `localhost:PORT`; `virtual` gives `HEAD /dir/key.bin` with Host `testbucket.localhost:PORT`; an invalid value is an error and sends nothing.
+
 ## Version 0.10.2 — Bug fixes: every byte of a `direct://` object goes through O_DIRECT (#296); a failed multipart upload is aborted before the error is returned (#309); `compressed_bytes` is the stored size on every backend (#225); intermittent `test_direct_put_cancel_intact` (#299)
 
 ### Fixed — `direct://` objects of any size go through O_DIRECT (#296)

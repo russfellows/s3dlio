@@ -622,7 +622,7 @@ both_modes!(
             mode,
             &["foo/", "foo/a", "foo/b/c", "foobar", "fo", "other/x"],
         );
-        let r = f.run(&["-r"], "foo/");
+        let r = f.run(&["-r", "--force"], "foo/");
         assert_eq!(r.code, 0, "{}", f.ctx(&r));
         assert!(
             r.out
@@ -681,7 +681,7 @@ both_modes!(
                 "other/x",
             ],
         );
-        let r = f.run(&["-r"], "foo");
+        let r = f.run(&["-r", "--force"], "foo");
         assert_eq!(r.code, 0, "{}", f.ctx(&r));
         assert_eq!(
             deleted_request_keys(&f),
@@ -723,7 +723,7 @@ both_modes!(
     t6b_recursive_delete_of_file_txt_leaves_file_txt_bak,
     |mode| {
         let f = Fixture::new(mode, SIBLINGS);
-        let r = f.run(&["-r"], "file.txt");
+        let r = f.run(&["-r", "--force"], "file.txt");
         assert_eq!(r.code, 0, "{}", f.ctx(&r));
         assert_eq!(
             deleted_request_keys(&f),
@@ -771,7 +771,7 @@ both_modes!(
     t6c_recursive_delete_of_run_dot_1_takes_the_object_and_its_directory,
     |mode| {
         let f = Fixture::new(mode, SIBLINGS);
-        let r = f.run(&["-r"], "run.1");
+        let r = f.run(&["-r", "--force"], "run.1");
         assert_eq!(r.code, 0, "{}", f.ctx(&r));
         assert_eq!(
             deleted_request_keys(&f),
@@ -791,7 +791,7 @@ both_modes!(
     t6d_recursive_delete_of_a_directory_name_does_not_cross_into_dl2,
     |mode| {
         let f = Fixture::new(mode, SIBLINGS);
-        let r = f.run(&["-r"], "dl");
+        let r = f.run(&["-r", "--force"], "dl");
         assert_eq!(r.code, 0, "{}", f.ctx(&r));
         assert_eq!(
             deleted_request_keys(&f),
@@ -801,7 +801,7 @@ both_modes!(
         );
         assert!(f.mock.keys().contains("dl2/x"), "{}", f.ctx(&r));
         // a key that is not there and has no directory: nothing is deleted
-        let r = f.run(&["-r"], "file");
+        let r = f.run(&["-r", "--force"], "file");
         assert_eq!(r.code, 0, "{}", f.ctx(&r));
         assert!(f.mock.keys().contains("file.txt"), "{}", f.ctx(&r));
         f.assert_decoy_untouched();
@@ -812,25 +812,29 @@ both_modes!(
     t6e_recursive_delete_with_a_wildcard_is_an_explicit_glob,
     |mode| {
         let f = Fixture::new(mode, SIBLINGS);
-        // `file.txt*`: file.txt, file.txt.bak, file.txt2 -- the same directory level only
-        let r = f.run(&["-r"], "file.txt*");
+        // `file.txt*`: with -r the `*` crosses `/` (#227): file.txt, file.txt.bak, file.txt2, file.txt.d/x
+        let r = f.run(&["-r", "--force"], "file.txt*");
         assert_eq!(r.code, 0, "{}", f.ctx(&r));
         assert_eq!(
             deleted_request_keys(&f),
-            set(&["file.txt", "file.txt.bak", "file.txt2"]),
+            set(&["file.txt", "file.txt.bak", "file.txt2", "file.txt.d/x"]),
             "{}",
             f.ctx(&r)
         );
-        assert!(f.mock.keys().contains("file.txt.d/x"), "{}", f.ctx(&r));
         f.assert_decoy_untouched();
 
-        // `**` crosses '/', `*` does not
+        // with -r both `*` and `**` cross `/`
         let f = Fixture::new(mode, SIBLINGS);
-        let r = f.run(&["-r"], "dl/*");
+        let r = f.run(&["-r", "--force"], "dl/*");
         assert_eq!(r.code, 0, "{}", f.ctx(&r));
-        assert_eq!(deleted_request_keys(&f), set(&["dl/a"]), "{}", f.ctx(&r));
+        assert_eq!(
+            deleted_request_keys(&f),
+            set(&["dl/a", "dl/sub/b"]),
+            "{}",
+            f.ctx(&r)
+        );
         let f = Fixture::new(mode, SIBLINGS);
-        let r = f.run(&["-r"], "dl/**");
+        let r = f.run(&["-r", "--force"], "dl/**");
         assert_eq!(r.code, 0, "{}", f.ctx(&r));
         assert_eq!(
             deleted_request_keys(&f),
@@ -841,22 +845,25 @@ both_modes!(
     }
 );
 
-both_modes!(
-    t6f_delete_without_r_never_reads_a_star_as_a_wildcard,
-    |mode| {
-        let f = Fixture::new(mode, SIBLINGS);
-        let r = f.run(&[], "file.txt*");
-        assert_eq!(r.code, 0, "{}", f.ctx(&r));
-        assert_one_delete_no_lookup(&f, &r, "file.txt*");
-        assert_eq!(f.mock.keys(), set(SIBLINGS), "{}", f.ctx(&r));
-    }
-);
+both_modes!(t6f_delete_without_r_a_star_is_a_one_level_glob, |mode| {
+    // #227: without -r a `*` selects one directory level; nested keys stay.
+    let f = Fixture::new(mode, SIBLINGS);
+    let r = f.run(&[], "file.txt*");
+    assert_eq!(r.code, 0, "{}", f.ctx(&r));
+    assert_eq!(
+        deleted_request_keys(&f),
+        set(&["file.txt", "file.txt.bak", "file.txt2"]),
+        "{}",
+        f.ctx(&r)
+    );
+    assert!(f.mock.keys().contains("file.txt.d/x"), "{}", f.ctx(&r));
+});
 
 both_modes!(
     t6g_recursive_delete_refuses_a_wildcard_key_ending_in_slash,
     |mode| {
         let f = Fixture::new(mode, SIBLINGS);
-        let r = f.run(&["-r"], "dl/*/");
+        let r = f.run(&["-r", "--force"], "dl/*/");
         assert_ne!(r.code, 0, "{}", f.ctx(&r));
         assert!(r.out.contains("not defined"), "{}", f.ctx(&r));
         assert!(deleted_request_keys(&f).is_empty(), "{}", f.ctx(&r));
@@ -921,7 +928,7 @@ both_modes!(t8b_pattern_filters_the_recursive_selection, |mode| {
         mode,
         &["logs/a.log", "logs/b.txt", "logs/sub/c.log", "other/z.log"],
     );
-    let r = f.run(&["-r", "-p", "\\.log$"], "logs/");
+    let r = f.run(&["-r", "--force", "-p", "\\.log$"], "logs/");
     assert_eq!(r.code, 0, "{}", f.ctx(&r));
     assert!(
         r.out
@@ -957,7 +964,7 @@ both_modes!(t9_per_key_delete_error_fails_and_names_the_key, |mode| {
         .expect("state")
         .delete_error_keys
         .insert("foo/b".to_string());
-    let r = f.run(&["-r"], "foo/");
+    let r = f.run(&["-r", "--force"], "foo/");
     assert_ne!(r.code, 0, "must fail:\n{}", f.ctx(&r));
     assert!(r.out.contains("foo/b"), "must name the key:\n{}", f.ctx(&r));
     assert!(
@@ -978,7 +985,7 @@ both_modes!(t10_recursive_pages_and_batches_cover_every_object, |mode| {
     seed.extend(["bigger", "other/x"]);
     let f = Fixture::new(mode, &seed);
     f.mock.state.lock().expect("state").page_size = Some(1000);
-    let r = f.run(&["-r"], "big/");
+    let r = f.run(&["-r", "--force"], "big/");
     assert_eq!(r.code, 0, "exit {} output {:?}", r.code, r.out);
     assert!(
         r.out
@@ -1025,7 +1032,7 @@ both_modes!(t11_no_delete_request_is_sent_after_a_failure, |mode| {
         st.delete_delay_ms = 150;
         st.delete_error_keys.insert("many/00000".to_string());
     }
-    let r = f.run(&["-r"], "many/");
+    let r = f.run(&["-r", "--force"], "many/");
     assert_ne!(r.code, 0, "must fail:\n{}", f.ctx(&r));
     let sent = deleted_request_key_list(&f);
     assert_eq!(
@@ -1059,7 +1066,7 @@ both_modes!(t12_truncated_page_without_token_is_an_error, |mode| {
         st.page_size = Some(3);
         st.truncate_without_token = true;
     }
-    let r = f.run(&["-r"], "foo/");
+    let r = f.run(&["-r", "--force"], "foo/");
     assert_ne!(r.code, 0, "must fail:\n{}", f.ctx(&r));
     assert!(
         r.out.contains("truncated") && r.out.contains("listing failed"),
@@ -1092,7 +1099,7 @@ both_modes!(t13_listing_error_midway_is_reported_accurately, |mode| {
         st.page_size = Some(2);
         st.list_failure = ListFailure::AfterFirstPage;
     }
-    let r = f.run(&["-r"], "foo/");
+    let r = f.run(&["-r", "--force"], "foo/");
     assert_ne!(r.code, 0, "must fail:\n{}", f.ctx(&r));
     // The listing failed while the batch holding foo/a and foo/b was being
     // assembled: that batch is NOT sent, its keys are counted as not attempted.
@@ -1133,7 +1140,7 @@ both_modes!(
             st.page_size = Some(1200);
             st.list_failure = ListFailure::AfterFirstPage;
         }
-        let r = f.run(&["-r"], "many/");
+        let r = f.run(&["-r", "--force"], "many/");
         assert_ne!(r.code, 0, "must fail:\n{}", f.ctx(&r));
         // page 1 listed 1200 keys: 1000 form a full batch (sent), 200 are the
         // partial batch in which page 2 failed (not sent)
@@ -1161,7 +1168,7 @@ both_modes!(
     |mode| {
         let f = Fixture::new(mode, &["foo/a", "foo/b"]);
         f.mock.state.lock().expect("state").list_failure = ListFailure::EveryList;
-        let r = f.run(&["-r"], "foo/");
+        let r = f.run(&["-r", "--force"], "foo/");
         assert_ne!(r.code, 0, "must fail:\n{}", f.ctx(&r));
         assert!(
             r.out.contains("cannot list objects under prefix")
@@ -1186,7 +1193,7 @@ both_modes!(
 // ----------------------------------------------------------------------------
 both_modes!(t15_pattern_matching_nothing_is_reported, |mode| {
     let f = Fixture::new(mode, &["logs/a.log", "logs/b.txt", "logs/c.txt"]);
-    let r = f.run(&["-r", "-p", "zzz"], "logs/");
+    let r = f.run(&["-r", "--force", "-p", "zzz"], "logs/");
     assert_eq!(r.code, 0, "{}", f.ctx(&r));
     assert!(
         r.out.contains("No objects under prefix")
@@ -1207,7 +1214,7 @@ both_modes!(t15_pattern_matching_nothing_is_reported, |mode| {
 #[test]
 fn t16_recursive_on_a_malformed_uri_reports_the_listing_error() {
     let f = Fixture::new(Mode::Global, &["a", "b/c"]);
-    let r = f.run_uri(&["-r"], "s3://bkt");
+    let r = f.run_uri(&["-r", "--force"], "s3://bkt");
     assert_ne!(r.code, 0, "{}", f.ctx(&r));
     assert!(
         r.out.contains("cannot list objects under prefix s3://bkt")
@@ -1253,7 +1260,7 @@ fn t17_file_backend_exact_delete_of_a_directory_is_refused() {
     }
 
     // -r with a trailing '/': the existing recursive contract
-    let r = f.run_uri(&["-r"], &format!("file://{}/", dir.display()));
+    let r = f.run_uri(&["-r", "--force"], &format!("file://{}/", dir.display()));
     assert_eq!(r.code, 0, "{}", f.ctx(&r));
     assert!(!dir.join("f1").exists() && !dir.join("sub").join("g").exists());
 
