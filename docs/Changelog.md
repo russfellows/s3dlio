@@ -12,6 +12,12 @@
   generator too, because dgen-data's threads did not survive a fork; they are now started anew. Test:
   `a_streaming_generator_works_in_a_fork_child_of_a_process_that_used_one` in `tests/fork_globals_297.rs` (RED before, GREEN after).
 
+### Fixed — `s3-cli list` could hang when the store logged a message (#319)
+
+`list` held the lock of standard output for the whole listing. Log messages go to standard output as well, so
+another thread that logged one waited for the listing, and the listing waited for that thread. The lock is
+now taken for each line. Contributed by @potatogim.
+
 ## Version 0.10.4 — 2026-12-18 — Bug fixes and safeguards: `AWS_S3_ADDRESSING_STYLE` applies to every S3 request (#315); a recursive delete needs `--force` or a `*` (#227, behavior change); Python `create_direct_filesystem_writer` uses O_DIRECT (#311)
 
 ### Fixed — `AWS_S3_ADDRESSING_STYLE` now applies to every S3 request (#315)

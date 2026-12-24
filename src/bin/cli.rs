@@ -1416,8 +1416,8 @@ async fn generic_list_cmd(
 
     let mut stream = store.list_stream(uri, recursive);
     let count = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
-    let stdout = io::stdout();
-    let mut out = stdout.lock();
+    // Locked per line, never across an `.await`: log lines of other threads go to stdout too.
+    let mut out = io::stdout();
 
     // Create progress bar for count-only mode with background update task
     let start = std::time::Instant::now();
@@ -2430,11 +2430,28 @@ async fn put_many_cmd(
 #[cfg(test)]
 mod tests {
     use super::{
-        build_s3_endpoint_uris, build_s3_host_root_uris, extract_container_name, parse_human_count,
-        parse_human_size, parse_jobs, Cli, Command,
+        build_s3_endpoint_uris, build_s3_host_root_uris, extract_container_name, generic_list_cmd,
+        parse_human_count, parse_human_size, parse_jobs, Cli, Command,
     };
     use clap::Parser;
     use s3dlio::constants::MAX_JOBS;
+
+    /// `ls` must not hold the stdout lock while it waits for the store: log lines go to stdout
+    /// too, so a thread of the store that logs one would wait for `ls` for ever. A `StdoutLock` is
+    /// not `Send`: this does not compile when the future holds one across an `.await`.
+    #[tokio::test]
+    async fn ls_holds_no_stdout_lock_while_it_waits() {
+        fn run<T>(
+            work: impl std::future::Future<Output = T> + Send,
+        ) -> impl std::future::Future<Output = T> + Send {
+            work
+        }
+        let dir = tempfile::tempdir().expect("tempdir");
+        let uri = format!("file://{}/", dir.path().display());
+        run(generic_list_cmd(&uri, false, None, false))
+            .await
+            .expect("ls of an empty directory");
+    }
 
     // ------------------------------------------------------------------
     // extract_container_name — no network access, pure string parsing
