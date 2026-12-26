@@ -18,6 +18,13 @@
 another thread that logged one waited for the listing, and the listing waited for that thread. The lock is
 now taken for each line. Contributed by @potatogim.
 
+### Fixed — the DLIO adapters failed on large objects of other schemes than `s3://` (#321)
+
+`s3dlio.integrations.dlio` sent every object from the multipart threshold on (32 MiB by default) to `MultipartUploadWriter`,
+which takes `s3://` only, so `file://`, `direct://`, `az://` and `gs://` failed with "URI must start with s3://". Those
+schemes now use `put_bytes`, whatever the size. New test: `python/tests/test_dlio_storage_non_s3_schemes.py`. Contributed by
+@potatogim.
+
 ## Version 0.10.4 — 2026-12-18 — Bug fixes and safeguards: `AWS_S3_ADDRESSING_STYLE` applies to every S3 request (#315); a recursive delete needs `--force` or a `*` (#227, behavior change); Python `create_direct_filesystem_writer` uses O_DIRECT (#311)
 
 ### Fixed — `AWS_S3_ADDRESSING_STYLE` now applies to every S3 request (#315)

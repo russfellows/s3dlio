@@ -105,3 +105,14 @@ def multipart_disabled() -> bool:
     """
     raw = os.environ.get("S3DLIO_DISABLE_MULTIPART", "")
     return raw.strip().lower() in ("1", "true", "yes", "on")
+
+
+def use_multipart(uri: str, size: int) -> bool:
+    """Whether an object of ``size`` bytes goes to ``MultipartUploadWriter``.
+
+    It takes ``s3://`` URIs only: an object for another backend goes to
+    ``put_bytes``, whatever its size.
+    """
+    if "://" in uri and not uri.startswith("s3://"):
+        return False
+    return not multipart_disabled() and size >= multipart_threshold_bytes()
