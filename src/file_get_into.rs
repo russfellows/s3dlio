@@ -459,7 +459,7 @@ impl<'a> Reader<'a> {
         span: &mut SpanMark<'_>,
     ) -> Result<(), ChunkError> {
         use crate::direct_bounce::{SendPtr, NEVER_CANCELLED};
-        use crate::file_store_direct::{pread_raw, read_direct_into};
+        use crate::file_store_direct::{read_direct_into, read_until};
 
         let len = dst.len();
         let head = if (dst.as_ptr() as usize).is_multiple_of(alignment) {
@@ -469,28 +469,24 @@ impl<'a> Reader<'a> {
         };
 
         if head > 0 {
-            let max_io =
-                (crate::constants::MAX_SINGLE_IO_BYTES / alignment * alignment).max(alignment);
-            let base = dst.as_mut_ptr();
-            let mut done = 0;
-            while done < head {
-                let want = (head - done).min(max_io);
-                // SAFETY: `[done, done + want)` lies inside `dst` (done + want <= head <= len),
-                // which is valid for writes and exclusively ours; its address and `want` are
-                // multiples of the alignment, as O_DIRECT requires.
-                let got = pread_raw(
+            // SAFETY: `dst[..head]` is valid for writes and exclusively ours; its address and
+            // `head` are whole alignment units, as O_DIRECT requires.
+            let got = unsafe {
+                read_until(
                     &self.file,
-                    SendPtr(unsafe { base.add(done) }),
-                    want,
-                    (offset + done) as u64,
+                    SendPtr(dst.as_mut_ptr()),
+                    head,
+                    offset as u64,
+                    head,
                 )
-                .map_err(ChunkError::Io)?;
-                if got == 0 {
-                    return Err(ChunkError::Short);
-                }
-                span.record_copy((offset + done) as u64, got as u64)
+            }
+            .map_err(ChunkError::Io)?;
+            if got > 0 {
+                span.record_copy(offset as u64, got as u64)
                     .map_err(ChunkError::Progress)?;
-                done += got;
+            }
+            if got < head {
+                return Err(ChunkError::Short);
             }
         }
 

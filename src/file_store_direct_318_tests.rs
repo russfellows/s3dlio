@@ -401,3 +401,188 @@ async fn a_file_that_changes_size_mid_read_never_gives_wrong_bytes() {
         got.expect_err("get_into");
     }
 }
+
+/// A read that ends off a page boundary at the end of a file is never followed by another read:
+/// its offset would be unaligned (the check in `pread_raw` refuses it).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_read_that_ends_unaligned_at_end_of_file_is_not_repeated() {
+    let Some(dir) = odirect_dir() else { return };
+    let path = dir.path().join("eof.bin");
+    for len in [100usize, PAGE + 1, 3 * MIB + 5, CHUNK + 5, 40 * MIB + 3] {
+        let data = pattern(len);
+        std::fs::write(&path, &data).unwrap();
+        for store in [store(), range_engine_store()] {
+            assert!(store.get(&uri(&path)).await.expect("get").as_ref() == &data[..]);
+            for (offset, length) in [(0u64, None), (18, Some(u64::MAX)), (41, Some(len as u64))] {
+                let got = store
+                    .get_range(&uri(&path), offset, length)
+                    .await
+                    .unwrap_or_else(|e| panic!("{len} {offset}: {e:#}"));
+                assert!(got.as_ref() == &data[offset as usize..], "{len} {offset}");
+            }
+            let mut back = vec![0u8; len + 2 * PAGE];
+            let aligned = back.as_ptr().align_offset(PAGE);
+            for off in [aligned, aligned + 1] {
+                store
+                    .get_into(
+                        &uri(&path),
+                        &mut back[off..off + len],
+                        &ReceiveProgress::new(),
+                    )
+                    .await
+                    .unwrap_or_else(|e| panic!("get_into {len}: {e:#}"));
+                assert!(back[off..off + len] == data[..]);
+            }
+        }
+    }
+}
+
+/// A short read that stops off a page boundary in the middle of a file is an error, never short
+/// data.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_short_read_in_the_middle_of_a_file_is_an_error() {
+    let Some(dir) = odirect_dir() else { return };
+    let path = dir.path().join("short.bin");
+    let len = 3 * MIB;
+    std::fs::write(&path, pattern(len)).unwrap();
+    let store = store();
+    let fault = || arm(&path, Op::Read, At::Any, Action::Cap(1000));
+    let stopped = |err: anyhow::Error| {
+        let text = format!("{err:#}");
+        assert!(text.contains("stopped at byte 1000"), "{text}");
+    };
+
+    {
+        let _f = fault();
+        stopped(store.get(&uri(&path)).await.expect_err("get"));
+    }
+    {
+        let _f = fault();
+        stopped(
+            store
+                .get_range(&uri(&path), 0, None)
+                .await
+                .expect_err("range"),
+        );
+    }
+    {
+        let mut back = vec![0u8; len + PAGE];
+        let off = back.as_ptr().align_offset(PAGE);
+        let _f = fault();
+        let got = store
+            .get_into(
+                &uri(&path),
+                &mut back[off..off + len],
+                &ReceiveProgress::new(),
+            )
+            .await;
+        stopped(got.expect_err("get_into"));
+    }
+    {
+        let _f = fault();
+        stopped(
+            range_engine_store()
+                .get(&uri(&path))
+                .await
+                .expect_err("engine"),
+        );
+    }
+}
+
+/// The three things every direct call must have on a page boundary: each one alone is caught.
+#[test]
+fn the_alignment_check_catches_address_length_and_offset() {
+    let page = system_page_size();
+    assert!(check_direct_alignment(4 * page, page, 0).is_ok());
+    for (addr, len, offset, what) in [
+        (4 * page + 8, page, 0, "address"),
+        (4 * page, page - 1, 0, "length"),
+        (4 * page, page, 512, "offset"),
+    ] {
+        let err = check_direct_alignment(addr, len, offset).expect_err(what);
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput, "{what}");
+        let text = err.to_string();
+        for value in [
+            format!("{addr:#x}"),
+            format!("length {len}"),
+            format!("offset {offset}"),
+        ] {
+            assert!(text.contains(&value), "{what}: no {value} in {text}");
+        }
+    }
+}
+
+/// `pread_raw` and `write_all_at` do not send a call the check refuses. The file is opened
+/// WITHOUT O_DIRECT, so the kernel would accept each of them: nothing may reach it.
+#[test]
+fn an_unaligned_direct_call_is_not_sent() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("f");
+    std::fs::write(&path, vec![7u8; 4 * system_page_size()]).unwrap();
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&path)
+        .unwrap();
+    let page = system_page_size();
+    let mut buf = AlignedBuf::new_zeroed(2 * page, page).unwrap();
+    for (skew, len, offset) in [(8, page, 0), (0, page - 1, 0), (0, page, 1)] {
+        let ptr = crate::direct_bounce::SendPtr(unsafe { buf.as_mut_ptr().add(skew) });
+        let read = pread_raw(&file, ptr, len, offset as u64);
+        assert_eq!(read.unwrap_err().kind(), std::io::ErrorKind::InvalidInput);
+        let write = write_all_at(&file, &buf.as_mut_slice()[skew..skew + len], offset as u64);
+        assert_eq!(write.unwrap_err().kind(), std::io::ErrorKind::InvalidInput);
+    }
+    assert!(std::fs::read(&path).unwrap().iter().all(|b| *b == 7));
+}
+
+/// Alignments below a page in the configuration: every transfer still works, and passes the check.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_configured_alignment_below_a_page_still_sends_whole_pages() {
+    let Some(dir) = odirect_dir() else { return };
+    let len = 3 * MIB + 5;
+    let data = pattern(len);
+    for alignment in [0, 1, 512] {
+        let store = ConfigurableFileSystemObjectStore::new(FileSystemConfig {
+            direct_io: true,
+            alignment,
+            // A pool whose buffers are aligned to less than a page.
+            buffer_pool: Some(
+                BufferPoolConfig {
+                    capacity: 2,
+                    buffer_size: 64 * 1024,
+                    alignment: 512,
+                }
+                .build()
+                .unwrap(),
+            ),
+            ..FileSystemConfig::default()
+        });
+        let path = dir.path().join(format!("low-{alignment}"));
+        store
+            .put(&uri(&path), Bytes::from(data.clone()).slice(1..))
+            .await
+            .expect("put");
+        let want = &data[1..];
+        assert!(store.get(&uri(&path)).await.expect("get").as_ref() == want);
+        for _ in 0..4 {
+            let got = store
+                .get_range(&uri(&path), 513, Some(5000))
+                .await
+                .expect("range");
+            assert!(got.as_ref() == &want[513..5513]);
+        }
+        let mut dst = vec![0u8; want.len()];
+        store
+            .get_into(&uri(&path), &mut dst, &ReceiveProgress::new())
+            .await
+            .expect("get_into");
+        assert!(dst == want);
+        let streamed = dir.path().join(format!("streamed-{alignment}"));
+        let mut writer = store.get_writer(&uri(&streamed)).await.expect("writer");
+        writer.write_chunk(&data[..1000]).await.expect("chunk");
+        writer.write_chunk(&data[1000..]).await.expect("chunk");
+        writer.finalize().await.expect("finalize");
+        assert!(std::fs::read(&streamed).unwrap() == data);
+    }
+}

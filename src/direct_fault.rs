@@ -27,6 +27,8 @@ pub(crate) enum Op {
 pub(crate) enum Action {
     /// Fail with this errno.
     Fail(i32),
+    /// Report at most this many bytes of a read, once: a short read.
+    Cap(usize),
     /// Set the file's length, once, before the call: a file that shrinks or grows mid-transfer.
     SetLen(u64),
 }
@@ -103,13 +105,15 @@ pub(crate) fn on_open(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// Before an O_DIRECT read or write at `offset`.
-pub(crate) fn on_io(file: &File, op: Op, offset: u64) -> io::Result<()> {
+/// Before an O_DIRECT read or write of `len` bytes at `offset`; returns the most bytes a read
+/// may report back.
+pub(crate) fn on_io(file: &File, op: Op, offset: u64, len: usize) -> io::Result<usize> {
     let list = faults();
     if list.is_empty() {
-        return Ok(());
+        return Ok(len);
     }
     let md = file.metadata()?;
+    let mut len = len;
     for fault in list.iter() {
         let applies = fault.op == op
             && match fault.at {
@@ -128,8 +132,9 @@ pub(crate) fn on_io(file: &File, op: Op, offset: u64) -> io::Result<()> {
                 .write(true)
                 .open(&fault.path)?
                 .set_len(new_len)?,
-            Action::SetLen(_) => {}
+            Action::Cap(cap) if first => len = len.min(cap),
+            Action::Cap(_) | Action::SetLen(_) => {}
         }
     }
-    Ok(())
+    Ok(len)
 }
