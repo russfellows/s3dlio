@@ -2215,8 +2215,6 @@ Known limits (none observed as a hang):
   handlers, so a busy parent can fork safely: measured 0 hangs in several thousand forked children
   with 4 and 8 parent threads calling s3dlio in a tight loop (see the Changelog). Earlier
   builds hung 1 to 9% of such children; that was s3dlio's own off-GIL drops, not a PyO3 limit.
-- A streaming `Generator` created in a child whose ancestor already created one runs with one
-  thread (dgen-data's pool is not fork-aware): correct, slower.
 - Fork from inside a thread-local destructor is not protected; one-time `OnceLock`/`Lazy`
   initialisation that is running on another thread at the fork, and third-party tables (dashmap,
   tracing), are theoretical windows.

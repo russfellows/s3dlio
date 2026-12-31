@@ -1,5 +1,17 @@
 # s3dlio Changelog
 
+## Unreleased
+
+### Changed — dgen-data 0.4.1 makes the generated data
+
+- Generated data costs far less CPU, and many processes share the threads that are of use instead of each starting one for every
+  CPU. Calls below 32 MiB run on the calling thread.
+- **The same seed gives other bytes than before** (`Generator(seed=...)`, `generate_controlled_data_alt`), and data with a compression
+  factor above 1 has another layout: every 4 KiB has the ratio.
+- **A streaming `Generator` in a forked process uses several threads again** (#297). It was limited to one if the parent had used a
+  generator too, because dgen-data's threads did not survive a fork; they are now started anew. Test:
+  `a_streaming_generator_works_in_a_fork_child_of_a_process_that_used_one` in `tests/fork_globals_297.rs` (RED before, GREEN after).
+
 ## Version 0.10.4 — 2026-12-18 — Bug fixes and safeguards: `AWS_S3_ADDRESSING_STYLE` applies to every S3 request (#315); a recursive delete needs `--force` or a `*` (#227, behavior change); Python `create_direct_filesystem_writer` uses O_DIRECT (#311)
 
 ### Fixed — `AWS_S3_ADDRESSING_STYLE` now applies to every S3 request (#315)

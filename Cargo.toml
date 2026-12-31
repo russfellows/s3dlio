@@ -118,7 +118,7 @@ ndarray      = "^0.17"
 
 # ---- Data generation library (high-performance, dedup-safe) ----------------
 # Provides UniqueXorStream, RollingPool, thread_local::next_slice.
-dgen-data = { version = "0.2.4", default-features = false }
+dgen-data = { version = "0.4.1", default-features = false }
 
 # Other (updated rand ecosystem to 0.9 for consistency)
 rayon       = { version = "^1.10" }

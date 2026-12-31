@@ -269,8 +269,8 @@ fn py_total_cpus() -> usize {
 /// ```
 #[pyclass(name = "Generator")]
 struct PyGenerator {
-    /// Guarded: a generator made before a fork() keeps dgen-data's parent-owned thread pool
-    /// state and is refused in the child (#297).
+    /// Guarded: a generator made before a fork() is refused in the child, like every other object
+    /// of the parent (#297); parent and child would write the same data.
     inner: crate::fork_guard::Guarded<DataGenerator>,
     chunk_size: usize,
 }
@@ -310,9 +310,7 @@ impl PyGenerator {
         let chunk_size = chunk_size.unwrap_or_else(DataGenerator::recommended_chunk_size);
 
         Ok(Self {
-            inner: crate::fork_guard::Guarded::new(DataGenerator::new(
-                crate::data_gen_alt::fork_safe_config(config),
-            )),
+            inner: crate::fork_guard::Guarded::new(DataGenerator::new(config)),
             chunk_size,
         })
     }
