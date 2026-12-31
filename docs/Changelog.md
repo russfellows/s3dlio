@@ -88,7 +88,7 @@ What the fallback had hidden now works with O_DIRECT:
 
 Three places made data with code of their own. All generated data now comes from dgen-data, and that code is gone.
 
-- **`s3-cli put` and `put-many`, Python `put()` and `put_many()` with their default settings, and `fill_controlled_data()`** repeated one block
+- **`s3-cli put`, Python `put()` and `put_async()` with their default settings, and `fill_controlled_data()`** repeated one block
   of 4 KiB with at most 64 bytes changed in each: zstd reduced an object of 8 MiB to 1.7% of its size. Storage that compresses looked much
   faster and larger than it is. The data now does not compress unless `compress_factor` asks for it.
 - **`generate_npz_bytes()`** made the same bytes in every call, so all files of one shape were identical, and storage that
