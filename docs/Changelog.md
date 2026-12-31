@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+### Changed — `direct://` range reads and the range engine copy nothing (#312)
+
+- The range engine reads each range straight into the result; before, every byte was copied once from a read buffer.
+  Its ranges are made whole pages. Only a last partial page is copied.
+- `get_range` returns the aligned buffer it read into, also on a store with a `buffer_pool`; before, it copied the
+  range out of a pooled buffer. The pool no longer serves these reads (it still bounds reads larger than a pooled
+  buffer).
+- Every result of `file://` and `direct://` reads through this store starts on a page, buffered reads included.
+
 ### Changed — every buffer s3dlio allocates for data starts on a page (#312, first part)
 
 `direct://` (`O_DIRECT`) cannot use memory that does not start on a page, and copies it through a bounce buffer.
