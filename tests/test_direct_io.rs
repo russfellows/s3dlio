@@ -160,7 +160,7 @@ async fn test_alignment_handling() -> Result<()> {
     let base_path = temp_dir.path().to_str().unwrap();
 
     let mut config = FileSystemConfig::direct_io();
-    config.alignment = 512; // Test with 512-byte alignment
+    config.alignment = 512; // below a page: raised to the page size
     let store = ConfigurableFileSystemObjectStore::new(config);
 
     let test_uri = format!("file://{}/test_alignment.dat", base_path);

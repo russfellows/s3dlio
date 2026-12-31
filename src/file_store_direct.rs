@@ -41,7 +41,9 @@ use crate::object_store::{
 pub struct FileSystemConfig {
     /// Enable O_DIRECT I/O to bypass page cache (Linux/Unix only)
     pub direct_io: bool,
-    /// Buffer alignment for O_DIRECT (typically system page size)
+    /// Alignment of O_DIRECT buffers, lengths and offsets. `direct://` uses
+    /// `max(alignment, system page size)`, rounded up to a power of two: a smaller value (0, 512)
+    /// is raised to the page size, a larger one is kept.
     pub alignment: usize,
     /// Opt-out threshold for the WHOLE-OBJECT operations (`put`, `get`, `get_into`): with
     /// `direct_io` set, a non-empty object SMALLER than this many bytes is read and written with
@@ -187,6 +189,15 @@ fn get_system_page_size() -> usize {
     {
         DEFAULT_PAGE_SIZE // Default fallback for non-Unix systems
     }
+}
+
+/// The alignment of every direct transfer: the configured one, raised to at least the system
+/// page size and to a power of two. Devices with 4 KiB sectors refuse anything smaller.
+pub(crate) fn direct_alignment(configured: usize) -> usize {
+    let at_least_a_page = configured.max(system_page_size());
+    at_least_a_page
+        .checked_next_power_of_two()
+        .unwrap_or_else(system_page_size)
 }
 
 /// Round `n` down to a multiple of `alignment`.
@@ -933,7 +944,7 @@ impl DirectIOWriter {
             ));
         }
 
-        let alignment = config.alignment.max(1);
+        let alignment = direct_alignment(config.alignment);
         let staging_cap =
             round_down(DEFAULT_DIRECT_IO_WRITER_STAGING_SIZE, alignment).max(alignment);
 
@@ -990,7 +1001,7 @@ impl DirectIOWriter {
 
     /// Feed `data` to the O_DIRECT stream (see the type docs for the copy rules).
     fn stage_direct(&mut self, mut data: &[u8]) -> Result<()> {
-        let alignment = self.config.alignment.max(1);
+        let alignment = direct_alignment(self.config.alignment);
         let max_io = round_down(MAX_SINGLE_IO_BYTES, alignment).max(alignment);
         while !data.is_empty() {
             // Data is already staged (an earlier chunk ended off a block boundary): top the
@@ -1043,7 +1054,7 @@ impl DirectIOWriter {
         if self.staging.is_some() {
             return Ok(());
         }
-        let alignment = self.config.alignment.max(1);
+        let alignment = direct_alignment(self.config.alignment);
         // Allocation failure is an error to the caller, never a panic; halve until it fits.
         let mut cap = self.staging_cap;
         let buf = loop {
@@ -1156,7 +1167,7 @@ impl ObjectWriter for DirectIOWriter {
             // (< one alignment unit) goes out as ONE zero-padded block, also with O_DIRECT, and the
             // file is truncated back to its exact length (issue #296). The block is written from
             // the staging buffer in place: the remainder already sits at an aligned offset in it.
-            let alignment = self.config.alignment.max(1);
+            let alignment = direct_alignment(self.config.alignment);
             let aligned = round_down(self.staged, alignment);
             let remainder = self.staged - aligned;
             if aligned > 0 {
@@ -1338,9 +1349,9 @@ impl ConfigurableFileSystemObjectStore {
     }
 
     /// Convert a URI to a filesystem path (accepts both file:// and direct:// schemes)
-    /// The O_DIRECT alignment, never 0 (a 0 in the config would divide by zero).
+    /// The O_DIRECT alignment (see [`direct_alignment`]).
     fn alignment(&self) -> usize {
-        self.config.alignment.max(1)
+        direct_alignment(self.config.alignment)
     }
 
     fn uri_to_path(uri: &str) -> Result<PathBuf> {
@@ -3723,5 +3734,38 @@ mod write_chunk_cancel_tests {
         );
         assert_eq!(std::fs::read(&path).expect("read file"), data);
         Box::new(writer).finalize().await.expect("finalize");
+    }
+}
+
+/// Direct I/O needs page-aligned addresses, lengths and offsets (and 4 KiB-sector devices refuse
+/// less): whatever is configured, `direct://` never aligns to less than the system page size.
+#[cfg(test)]
+mod direct_alignment_tests {
+    use super::*;
+
+    #[test]
+    fn the_direct_alignment_is_never_below_a_page() {
+        let page = system_page_size();
+        for configured in [
+            0,
+            1,
+            512,
+            1000,
+            page - 1,
+            page,
+            page + 1,
+            3 * page,
+            16 * page,
+        ] {
+            let store = ConfigurableFileSystemObjectStore::new(FileSystemConfig {
+                direct_io: true,
+                alignment: configured,
+                ..FileSystemConfig::default()
+            });
+            let got = store.alignment();
+            assert!(got >= page, "{configured}: {got}");
+            assert!(got >= configured, "{configured}: {got}");
+            assert!(got.is_power_of_two(), "{configured}: {got}");
+        }
     }
 }

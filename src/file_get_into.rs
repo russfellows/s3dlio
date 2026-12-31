@@ -75,7 +75,8 @@ pub(crate) const GET_INTO_CHUNK_BYTES: usize = 16 * 1024 * 1024;
 /// O_DIRECT parameters of a store that reads with direct I/O.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct DirectParams {
-    /// The store's alignment for addresses, lengths and file offsets (never 0).
+    /// The store's alignment for addresses, lengths and file offsets; raised to at least the page
+    /// size before use.
     pub(crate) alignment: usize,
     /// Opt-out: a file smaller than this is read buffered (as `get` does). 0 (the default of
     /// `direct_io()`): every file is read with O_DIRECT (issue #296).
@@ -454,7 +455,9 @@ impl<'a> Reader<'a> {
                         return Ok((
                             file,
                             Mode::Direct {
-                                alignment: direct.alignment.max(1),
+                                alignment: crate::file_store_direct::direct_alignment(
+                                    direct.alignment,
+                                ),
                             },
                         ));
                     }
