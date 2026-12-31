@@ -413,19 +413,7 @@ impl ObjectStore for LoggedObjectStore {
     }
 
     async fn put(&self, uri: &str, data: Bytes) -> Result<()> {
-        let start = SystemTime::now();
-        let bytes = data.len() as u64;
-        // Bytes is zero-copy (reference counted, can be cloned cheaply)
-        let result = self.inner.put(uri, data).await;
-        let end = SystemTime::now();
-
-        let error = result.as_ref().err().map(|e| e.to_string());
-
-        // For PUT, first_byte represents when upload begins (start time)
-        // Future: Could track when first chunk ACK received for better accuracy
-        self.log_operation("PUT", uri, bytes, 1, start, Some(start), end, error);
-
-        result
+        self.put_with_report(uri, data).await.map(drop)
     }
 
     async fn put_with_report(&self, uri: &str, data: Bytes) -> Result<TransferReport> {

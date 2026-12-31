@@ -33,7 +33,6 @@ use s3dlio::object_store::{
     CompressionConfig, HeadMetadata, ObjectProperties, ObjectWriter, ReceiveProgress,
     TransferReport, WriterOptions,
 };
-use s3dlio::TransferReport;
 use s3dlio::{
     finalize_op_logger, global_logger, init_op_logger, LoggedObjectStore, ObjectMetadata,
     ObjectStore,
@@ -65,7 +64,6 @@ const METHODS: &[Expectation] = &[
     ("put", &["PUT"], &["put_with_report"]),
     ("put_with_report", &["PUT"], &["put_with_report"]),
     ("put_multipart", &["PUT"], &["put_multipart"]),
-    ("put_with_report", &["PUT"], &["put_with_report"]),
     ("list", &["LIST"], &["list"]),
     ("list_stream", &["LIST"], &["list_stream"]),
     ("stat", &["HEAD"], &["stat"]),
