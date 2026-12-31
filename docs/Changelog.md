@@ -25,7 +25,8 @@ struct field by field must add it or use `..Default::default()`).
 - `get_range` returns the aligned buffer it read into, also on a store with a `buffer_pool`; before, it copied the
   range out of a pooled buffer. The pool no longer serves these reads (it still bounds reads larger than a pooled
   buffer).
-- Every result of `file://` and `direct://` reads through this store starts on a page, buffered reads included.
+- Every result of a `file://` or `direct://` read through this store starts on a page, buffered reads included. The exception is a direct
+  `get_range` at an offset that is not on a page: the result is a view into the pages that were read, not a copy.
 
 ### Changed — every buffer s3dlio allocates for data starts on a page (#312, first part)
 
@@ -37,6 +38,7 @@ Until now only the `direct://` reads gave page-aligned data.
   and `gs://`, the data loaders, `read_npz()`, checkpoint shards. A `direct://` PUT of generated data of whole pages
   now uses no bounce buffer (before, every byte of it was copied through one). Memory allocated by others (Python
   `bytes` and NumPy, HTTP library chunks) is unchanged, and is never copied just to align it.
+- An object smaller than a page now takes a whole one: 20,000 files of 100 bytes held in memory after `get_many()` take 106 MiB, before 31.
 - New: `s3dlio.aligned_buffer(size)`, `s3dlio.is_page_aligned(buffer)`, `s3dlio.PAGE_SIZE`; Rust
   `memory::is_page_aligned` and `PageAligned<T>`.
 - `generate_into_buffer()` now writes straight into your buffer. It used to generate into a buffer of its own and copy,
@@ -70,6 +72,8 @@ What a caller sees:
 - On platforms without O_DIRECT, `direct://` is `Unsupported` instead of buffered.
 - `direct_io_counters()` keeps `put_fallbacks` and `get_fallbacks`; they are always 0.
 - Unchanged: `direct_io == false`, the `min_io_size` opt-out, empty objects, and the bounce pool's own behaviour.
+
+The data loaders also give the whole cause in their errors now, with the OS error number.
 
 What the fallback had hidden now works with O_DIRECT:
 

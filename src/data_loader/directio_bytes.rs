@@ -120,13 +120,14 @@ impl DirectIOBytesDataset {
 
     /// Read entire file contents using Direct I/O object store - returns Bytes for zero-copy
     async fn read_file(&self, uri: &str) -> Result<Bytes, DatasetError> {
-        let store = store_for_uri(uri)
-            .map_err(|e| DatasetError::from(format!("Failed to create Direct I/O store: {}", e)))?;
+        let store = store_for_uri(uri).map_err(|e| {
+            DatasetError::from(format!("Failed to create Direct I/O store: {:#}", e))
+        })?;
 
         // Return Bytes directly - zero-copy!
         store.get(uri).await.map_err(|e| {
             DatasetError::from(format!(
-                "Failed to read file with Direct I/O {}: {}",
+                "Failed to read file with Direct I/O {}: {:#}",
                 uri, e
             ))
         })
@@ -182,6 +183,25 @@ mod tests {
     use super::*;
     use std::fs;
     use tempfile::TempDir;
+
+    /// The error of a failed read says why, down to the number of the operating system (#318).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_failed_read_names_the_os_error() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("closed.bin");
+        fs::write(&path, b"content").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
+        if fs::read(&path).is_ok() {
+            return crate::test_env::skip("this user may read everything");
+        }
+        let uri = format!("direct://{}", path.display());
+        let dataset = DirectIOBytesDataset::from_uri(&uri).unwrap();
+        let error = dataset.get(0).await.expect_err("closed").to_string();
+        let expected = format!("os error {}", libc::EACCES);
+        assert!(error.contains(&expected), "{error}");
+    }
 
     #[tokio::test]
     async fn test_single_file_direct_io() {

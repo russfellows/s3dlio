@@ -115,13 +115,13 @@ async fn fetch_and_parse(uri: &str, footer_cap: u64) -> anyhow::Result<CachedFil
     // Use the generic ObjectStore so all URI schemes work:
     // s3://, file://, direct://, az://, gs://
     let store =
-        store_for_uri(uri).map_err(|e| anyhow::anyhow!("store_for_uri '{}': {}", uri, e))?;
+        store_for_uri(uri).map_err(|e| anyhow::anyhow!("store_for_uri '{}': {:#}", uri, e))?;
 
     // 1. Stat to get file size.
     let stat = store
         .stat(uri)
         .await
-        .map_err(|e| anyhow::anyhow!("stat '{}': {}", uri, e))?;
+        .map_err(|e| anyhow::anyhow!("stat '{}': {:#}", uri, e))?;
     let file_size = stat.size;
 
     // 2. Fetch last `footer_cap` bytes (or the whole file if smaller).
@@ -130,7 +130,7 @@ async fn fetch_and_parse(uri: &str, footer_cap: u64) -> anyhow::Result<CachedFil
     let buf: Bytes = store
         .get_range(uri, offset, Some(fetch_len))
         .await
-        .map_err(|e| anyhow::anyhow!("footer GET '{}': {}", uri, e))?;
+        .map_err(|e| anyhow::anyhow!("footer GET '{}': {:#}", uri, e))?;
 
     // 3. Validate PAR1 magic.
     const MAGIC: &[u8; 4] = b"PAR1";
