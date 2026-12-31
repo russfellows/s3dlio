@@ -2,6 +2,39 @@
 
 ## Unreleased
 
+### Changed (behavior change) — `direct://` never falls back to buffered I/O (#318)
+
+`direct://` asks for O_DIRECT, and s3dlio now does that or returns the error. Before, a failed O_DIRECT transfer (whole
+PUT, whole GET, `get_range`, the range-engine download, `get_into`) was redone through the page cache with at most a log
+line, and reported success.
+
+What a caller sees:
+
+- The error, with the OS error number underneath (`std::io::Error` in the error chain) and a message such as
+  `O_DIRECT write failed for /x/y: Invalid argument (os error 22)` (`{:#}` in Rust, the exception text in Python). This
+  holds for every cause: `EINVAL` and `EOPNOTSUPP` from a file system without O_DIRECT, and also `EIO`, `EACCES`,
+  `EROFS`, `ENOSPC`, `EDQUOT`. There is no option to retry buffered.
+- On a file system without O_DIRECT (ramfs, some network and FUSE file systems), every `direct://` transfer now fails.
+  Use `file://` there, or catch the error and switch in your program
+  (`ConfigurableFileSystemObjectStore::test_direct_io_support()` answers in advance). Tools and benchmarks that relied on
+  the fallback now get errors: their numbers there were buffered I/O.
+- A failed direct PUT is not cleaned up and can leave an empty or partial file (the file is created before the kernel
+  refuses O_DIRECT).
+- On platforms without O_DIRECT, `direct://` is `Unsupported` instead of buffered.
+- `direct_io_counters()` keeps `put_fallbacks` and `get_fallbacks`; they are always 0.
+- Unchanged: `direct_io == false`, the `min_io_size` opt-out, empty objects, and the bounce pool's own behaviour.
+
+What the fallback had hidden now works with O_DIRECT:
+
+- `get_range` answers as on `file://` for an offset or length past the end of the file (up to `u64::MAX`), and a file
+  that shrinks while it is read is an error, not short data.
+- A read that ends off a page boundary at the end of a file is not repeated from there.
+- **Alignment is never below the system page size** (rounded up to a power of two): a configured
+  `FileSystemConfig::alignment` of 0 or 512 is raised to it. Every O_DIRECT read and write checks its buffer address,
+  length and file offset, and returns `InvalidInput` instead of sending a call that is not page aligned.
+- `test_direct_io_support()` probes with an aligned block and a uniquely named file (it used, truncated and removed
+  `.test_direct_io`).
+
 ### Fixed — "random" data that compressed 60 to 1, and NPZ files that were all the same
 
 Three places made data with code of their own. All generated data now comes from dgen-data, and that code is gone.

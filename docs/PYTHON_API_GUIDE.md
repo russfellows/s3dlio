@@ -112,7 +112,7 @@ if s3dlio.exists("s3://my-bucket/data.bin"):
 | `gs://` | `gs://bucket/key` | Google Cloud Storage |
 | `az://` | `az://account/container/key` | Azure Blob Storage |
 | `file://` | `file:///path/to/file` | Local filesystem |
-| `direct://` | `direct:///path/to/file` | Direct I/O (O_DIRECT) — bypasses the OS page cache. **v0.9.95:** correctly routed through `ConfigurableFileSystemObjectStore::with_direct_io()` in `get_many()` (previously silently used buffered I/O). |
+| `direct://` | `direct:///path/to/file` | Direct I/O (O_DIRECT) — bypasses the OS page cache. **v0.9.95:** correctly routed through `ConfigurableFileSystemObjectStore::with_direct_io()` in `get_many()` (previously silently used buffered I/O). Never falls back to buffered I/O: where O_DIRECT fails, the call raises the OS error (#318). |
 
 ---
 
@@ -583,8 +583,8 @@ stores, with these local specifics:
   (a `bytearray`, or a NumPy slice at an odd offset), is read through the shared bounce pool: the
   kernel fills an aligned bounce buffer and the bytes are copied once into `dst`. That copy cannot be
   avoided (O_DIRECT forbids unaligned memory); it is bounded by the pool's own buffers, never by the
-  size of the object. A file smaller than the store's minimum direct size, and a filesystem that
-  refuses O_DIRECT, are read with ordinary positional reads (still straight into `dst`).
+  size of the object. There is no buffered fallback (#318): on a filesystem that refuses O_DIRECT the
+  call raises `RuntimeError` naming the operation, the file and the OS error; use `file://` there.
 - A Python `bytearray` (and `bytes`-like buffers from `bytearray(n)`) is only 16-byte aligned, so on `direct://` it
   ALWAYS takes the bounce copy. To read with no copy, give `get_into_async` page-aligned memory: an anonymous `mmap`
   (`buf = mmap.mmap(-1, n)`), or a NumPy view cut at a page boundary:
