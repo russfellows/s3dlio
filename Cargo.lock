@@ -1780,9 +1780,9 @@ dependencies = [
 
 [[package]]
 name = "dgen-data"
-version = "0.4.1"
+version = "0.4.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d3cafb7bac9caaabb05e04ae5e8b8cdb66781de025a021144af0df55d4009867"
+checksum = "41bac0637499d5493636dc89e5294b0b36ecdc213606e8028da91e2d59352d6f"
 dependencies = [
  "anyhow",
  "bytes",

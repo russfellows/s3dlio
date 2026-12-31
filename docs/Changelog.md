@@ -73,7 +73,7 @@ Three places made data with code of their own. All generated data now comes from
 - `data_gen_mode`, `data_gen_algorithm` and `chunk_size` are still accepted; they made no other data and now have no effect.
 - Removed: the constants `BASE_BLOCK`, `A_BASE_BLOCK`, `HALF_BLK` and `MOD_SIZE`, and the dependencies `rand_xoshiro` and `rand_pcg`.
 
-### Changed — dgen-data 0.4.1 makes the generated data
+### Changed — dgen-data 0.4.2 makes the generated data
 
 - Generated data costs far less CPU, and many processes share the threads that are of use instead of each starting one for every
   CPU. Calls below 32 MiB run on the calling thread. Set `DGEN_THREADS` for another number of threads; `threads=` with more than 1

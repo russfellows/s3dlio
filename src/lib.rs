@@ -214,13 +214,7 @@ pub mod reqwest_client; // Reqwest-based HTTP client for AWS SDK (h2c + connecti
 pub use s3_client::configure_for_concurrency;
 
 // ===== Legacy Re-exports for Backward Compatibility =====
-// DEPRECATED FUNCTIONS REMOVED - Use fill_controlled_data() or data_gen_alt instead
-// Old exports commented out to prevent accidental usage:
-// #[allow(deprecated)]
-// pub use data_gen::generate_controlled_data;  // REMOVED: Use fill_controlled_data instead
-// #[allow(deprecated)]
-// pub use data_gen::generate_controlled_data_prand;  // REMOVED: Use fill_controlled_data instead
-pub use data_gen::fill_controlled_data; // Fill-in-place
+pub use data_gen::fill_controlled_data;
 
 // ===== Re-exports expected by tests/test_dataloader.rs at the crate root =====
 // Types:

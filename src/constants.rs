@@ -639,32 +639,11 @@ impl IoMode {
 // Data Generation Constants
 // =============================================================================
 
-/// Block size for LEGACY data_gen.rs algorithm (4096 bytes = 4 KiB)
-/// This is the fundamental unit for the old BASE_BLOCK-based algorithm.
-/// Changed to 4096 (standard page size) for:
-/// - Memory page alignment (optimal for direct I/O)
-/// - Better compatibility with O_DIRECT operations
-/// - Standard filesystem block size
+/// 4 KiB, a convenient unit for the sizes of test objects. Data generation does not use it.
 pub const BLK_SIZE: usize = 4096;
 
-/// Data generation block size for OPTIMIZED data_gen_alt.rs algorithm (1 MiB)
-///
-/// **PERFORMANCE OPTIMIZATION (backported from dgen-rs v0.1.5)**:
-/// Optimal L3 cache utilization provides ~3x performance improvement:
-/// - Better parallelization across cores  
-/// - Reduced thread pool overhead
-/// - Optimal for modern CPUs (Emerald Rapid, Sapphire Rapids)
-/// - 34% performance boost vs 64 KB blocks
-///
-/// **Benchmarks (dgen-rs v0.1.5)**:
-/// - UMA systems: 10.80 GB/s per core (C4-16, 8 cores)
-/// - Aggregate: 86-163 GB/s on single-socket systems
-/// - Compression ratio 2.0: 1.3-1.5x additional speedup
-///
-/// Data generation block size (1 MiB) - used by data_gen_alt for controlled
-/// deduplication and compression patterns. Named specifically to avoid
-/// confusion with other block size concepts (filesystem, storage, etc.).
-pub const DGEN_BLOCK_SIZE: usize = 1024 * 1024; // 1 MiB
+/// The blocks in which generated data repeats when deduplication is asked for (1 MiB)
+pub use dgen_data::constants::BLOCK_SIZE as DGEN_BLOCK_SIZE;
 
 // =============================================================================
 // Op-Log Streaming Constants

@@ -115,8 +115,8 @@ ndarray      = "^0.17"
 # ndarray-npy removed - we use custom NPY/NPZ implementation for better performance and zero-copy
 
 # ---- Data generation library (high-performance, dedup-safe) ----------------
-# Provides UniqueXorStream, RollingPool, thread_local::next_slice.
-dgen-data = { version = "0.4.1", default-features = false }
+# ALL generated data comes from this crate; do not add a generator here.
+dgen-data = { version = "0.4.2", default-features = false }
 
 # Other (updated rand ecosystem to 0.9 for consistency)
 rayon       = { version = "^1.10" }
