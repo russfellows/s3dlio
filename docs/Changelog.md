@@ -26,7 +26,8 @@ existing changes its signature.
 `warn` (default: use it, copy it, say so once per process), `allow`, or `error` (refuse before any I/O). It covers
 the source of `put`, the destination of `get_into`, and `generate_into_buffer`. New in Rust:
 `memory::UnalignedPolicy`, `memory::UnalignedBuffer`, `FileSystemConfig::unaligned_buffers` (code that builds that
-struct field by field must add it or use `..Default::default()`).
+struct field by field must add it or use `..Default::default()`). It is about the caller's memory only: what s3dlio
+builds and puts itself (checkpoint manifests and markers, uploaded files, the S3 connector writers) starts on a page.
 
 ### Changed — `direct://` range reads and the range engine copy nothing (#312)
 

@@ -1132,6 +1132,14 @@ pub(crate) fn advise_huge_pages(ptr: *mut u8, len: usize) {
     let _ = (ptr, len);
 }
 
+/// `value` as pretty JSON, written straight into a page-aligned buffer: what s3dlio builds and
+/// puts itself must never be refused as the caller's unaligned memory.
+pub(crate) fn page_json<T: serde::Serialize>(value: &T) -> serde_json::Result<Bytes> {
+    let mut out = PageVec::new();
+    serde_json::to_writer_pretty(&mut out, value)?;
+    Ok(out.into_bytes())
+}
+
 /// `src` copied into a page-aligned buffer, for the places that have to copy anyway.
 /// Aborts when the memory cannot be had, as `Bytes::copy_from_slice` does.
 pub fn page_copy(src: &[u8]) -> Bytes {

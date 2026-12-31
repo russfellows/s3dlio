@@ -100,6 +100,19 @@ def _list_by_key_prefix(uri: str):
     ]
 
 
+def _put_own_buffer(uri, view):
+    """put_bytes() of a writer's own buffer.
+
+    A BytesIO does not start on a page, and S3DLIO_DIRECT_IO_UNALIGNED is about the caller's
+    memory, not ours: for direct:// (which would copy it anyway) copy it to an aligned block.
+    """
+    if uri.startswith("direct://") and not _core.is_page_aligned(view):
+        block = _core.aligned_buffer(len(view))
+        memoryview(block).cast("B")[:] = view
+        view = block
+    _core.put_bytes(uri, view)
+
+
 class _BytesViewIO(io.RawIOBase):
     """
     Zero-copy file-like wrapper around s3dlio BytesView.
@@ -582,7 +595,7 @@ class S3Checkpoint:
                 # export for the blocking call), so the payload is never copied here.
                 mv = self.buffer.getbuffer()
                 try:
-                    _core.put_bytes(self.uri, mv)
+                    _put_own_buffer(self.uri, mv)
                 finally:
                     try:
                         mv.release()
@@ -727,7 +740,7 @@ class S3Client:
                     # put_bytes (it holds the export for the blocking call).
                     payload = self.buffer.getbuffer()
                     try:
-                        _core.put_bytes(self.uri, payload)
+                        _put_own_buffer(self.uri, payload)
                     finally:
                         try:
                             payload.release()
