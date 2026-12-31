@@ -30,7 +30,8 @@ use bytes::Bytes;
 use common::oplog_rows::{ops, read_rows};
 use futures::stream::{self, Stream};
 use s3dlio::object_store::{
-    CompressionConfig, HeadMetadata, ObjectProperties, ObjectWriter, ReceiveProgress, WriterOptions,
+    CompressionConfig, HeadMetadata, ObjectProperties, ObjectWriter, ReceiveProgress,
+    TransferReport, WriterOptions,
 };
 use s3dlio::TransferReport;
 use s3dlio::{
@@ -60,7 +61,9 @@ type Expectation = (
 const METHODS: &[Expectation] = &[
     ("get", &["GET"], &["get"]),
     ("get_range", &["GET_RANGE"], &["get_range"]),
-    ("put", &["PUT"], &["put"]),
+    // The wrapper uses one path for both.
+    ("put", &["PUT"], &["put_with_report"]),
+    ("put_with_report", &["PUT"], &["put_with_report"]),
     ("put_multipart", &["PUT"], &["put_multipart"]),
     ("put_with_report", &["PUT"], &["put_with_report"]),
     ("list", &["LIST"], &["list"]),
