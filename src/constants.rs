@@ -3,10 +3,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 // SPDX-FileCopyrightText: 2025 Russ Fellows <russ.fellows@gmail.com>
 
-use once_cell::sync::Lazy;
-use rand::RngCore;
-use std::sync::Arc;
-
 /// Default page size fallback when system detection fails (4096 bytes)
 pub const DEFAULT_PAGE_SIZE: usize = 4096;
 
@@ -646,9 +642,6 @@ impl IoMode {
 /// - Standard filesystem block size
 pub const BLK_SIZE: usize = 4096;
 
-/// Half block size for LEGACY data_gen.rs internal calculations
-pub const HALF_BLK: usize = BLK_SIZE / 2;
-
 /// Data generation block size for OPTIMIZED data_gen_alt.rs algorithm (1 MiB)
 ///
 /// **PERFORMANCE OPTIMIZATION (backported from dgen-rs v0.1.5)**:
@@ -667,10 +660,6 @@ pub const HALF_BLK: usize = BLK_SIZE / 2;
 /// deduplication and compression patterns. Named specifically to avoid
 /// confusion with other block size concepts (filesystem, storage, etc.).
 pub const DGEN_BLOCK_SIZE: usize = 1024 * 1024; // 1 MiB
-
-/// Modification region size for randomization (32 bytes)
-/// This determines the size of regions that get randomized within blocks
-pub const MOD_SIZE: usize = 32;
 
 // =============================================================================
 // Op-Log Streaming Constants
@@ -1102,24 +1091,6 @@ pub const ENV_GCS_ENDPOINT_URL: &str = "GCS_ENDPOINT_URL";
 /// rules apply as for [`ENV_GCS_ENDPOINT_URL`]: anonymous credentials.
 /// Example: STORAGE_EMULATOR_HOST=localhost:4443
 pub const ENV_STORAGE_EMULATOR_HOST: &str = "STORAGE_EMULATOR_HOST";
-
-/// A base random block of BLK_SIZE bytes, generated once and shared.
-/// Used by the single-pass data generation algorithm.
-pub static A_BASE_BLOCK: Lazy<Arc<Vec<u8>>> = Lazy::new(|| {
-    let mut rng = rand::rngs::ThreadRng::default();
-    let mut block = vec![0u8; BLK_SIZE];
-    rng.fill_bytes(&mut block[..]);
-    Arc::new(block)
-});
-
-/// Original base random block of BLK_SIZE bytes, generated once.
-/// Used by the two-pass reference implementation for comparison.
-pub static BASE_BLOCK: Lazy<Vec<u8>> = Lazy::new(|| {
-    let mut rng = rand::rngs::ThreadRng::default();
-    let mut block = vec![0u8; BLK_SIZE];
-    rng.fill_bytes(&mut block[..]);
-    block
-});
 
 /// Upper bound on how long the Python `atexit` hook waits, with the GIL
 /// released, for in-flight async result deliveries to finish before the

@@ -311,7 +311,7 @@ fn write_eocd(dst: &mut [u8], num_entries: u16, cd_size: u32, cd_offset: u32) {
 
 /// Build a complete NPZ archive with random data.
 ///
-/// Uses a single Vec<u8> allocation.  Rayon fills the x-data region directly
+/// Uses a single Vec<u8> allocation.  dgen-data fills the x-data region directly
 /// into the output buffer (no intermediate copy), then crc32fast computes the
 /// checksum over the already-hot pages.
 ///
@@ -325,10 +325,6 @@ pub fn generate_npz_bytes_raw(
     dtype_str: &str,
     num_samples: usize,
 ) -> Result<Vec<u8>> {
-    use rand::{RngCore, SeedableRng};
-    use rand_xoshiro::Xoshiro256PlusPlus;
-    use rayon::prelude::*;
-
     let npy_hdr_x = build_npy_header_typed(shape, dtype_str);
     let npy_hdr_y = build_npy_header_typed(&[num_samples], "<i8");
 
@@ -372,19 +368,8 @@ pub fn generate_npz_bytes_raw(
     // x.npy NPY header
     buf[off_x_npy_hdr..off_x_npy_hdr + npy_hdr_x.len()].copy_from_slice(&npy_hdr_x);
 
-    // x.npy random data -- Rayon writes directly into output buffer (no copy)
-    // Each 2 MiB chunk gets a unique seed; page faults distributed across all cores.
-    const CHUNK: usize = 2 * 1024 * 1024;
-    // Runs inside s3dlio's own, fork-aware rayon pool, never rayon's global one (#297).
-    crate::s3_client::with_rayon_pool(|| {
-        buf[off_x_data..off_x_data + x_data_size]
-            .par_chunks_mut(CHUNK)
-            .enumerate()
-            .for_each(|(i, chunk)| {
-                let mut rng = Xoshiro256PlusPlus::seed_from_u64(i as u64);
-                rng.fill_bytes(chunk);
-            });
-    });
+    // x.npy random data -- written directly into the output buffer (no copy), other data in every call
+    crate::data_gen::fill_controlled_data(&mut buf[off_x_data..off_x_data + x_data_size], 1, 1);
 
     // CRC32 over x.npy content -- pages already hot, fast L3/RAM read
     let crc_x = crc32fast::hash(&buf[off_x_npy_hdr..off_x_npy_hdr + x_npy_size]);
@@ -705,4 +690,23 @@ pub fn list_npz_arrays(data: &[u8]) -> Result<Vec<String>> {
         .collect();
 
     Ok(names)
+}
+
+#[cfg(test)]
+mod raw_archive_tests {
+    use super::generate_npz_bytes_raw;
+
+    /// Two archives of one shape used to be the same, byte for byte.
+    #[test]
+    fn two_raw_archives_have_different_data() {
+        let make = || generate_npz_bytes_raw(&[64, 1024, 16], "<f4", 1).expect("npz");
+        let (a, b) = (make(), make());
+        assert_eq!(a.len(), b.len());
+        let same = a.iter().zip(&b).filter(|(x, y)| x == y).count();
+        assert!(
+            same < a.len() / 100,
+            "{same} of {} bytes are equal",
+            a.len()
+        );
+    }
 }

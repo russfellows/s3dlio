@@ -5,68 +5,41 @@
 
 //! s3dlio-specific data generation glue.
 //!
-//! Core generation logic (DataGenerator, GeneratorConfig, generate_data, …) lives
-//! in the `dgen-data` crate and is re-exported from `data_gen_alt`.  This module
-//! contains only the s3dlio-specific helpers that wrap Config/ObjectType and the
+//! ALL random data comes from the `dgen-data` crate, re-exported from `data_gen_alt`: do not
+//! make any here.  This module contains only the s3dlio-specific helpers that wrap Config/ObjectType and the
 //! public `fill_controlled_data` API.
 
-use rand::{Rng, SeedableRng};
-use rayon::prelude::*;
+use bytes::Bytes;
 use tracing::{debug, info};
 
 use crate::config::Config;
 use crate::config::ObjectType;
-use crate::constants::{A_BASE_BLOCK, BASE_BLOCK, BLK_SIZE, HALF_BLK, MOD_SIZE};
 #[cfg(feature = "hdf5")]
 use crate::data_formats::build_hdf5;
-use crate::data_formats::{build_npz, build_raw, build_tfrecord};
+use crate::data_formats::{build_npz, build_tfrecord};
+use crate::data_gen_alt::{generate_controlled_data_alt, GeneratorConfig};
 
 // =============================================================================
 // Public API: generate_object
 // =============================================================================
 
 /// Build an object payload in the requested format.
-pub fn generate_object(cfg: &Config) -> anyhow::Result<bytes::Bytes> {
-    use crate::config::DataGenMode;
-
+///
+/// `data_gen_mode`, `data_gen_algorithm` and `chunk_size` are accepted for compatibility: every
+/// mode has the same generator.
+pub fn generate_object(cfg: &Config) -> anyhow::Result<Bytes> {
     let total_bytes = cfg.elements * cfg.element_size;
     info!(
         "Generating object: type={:?}, elements={}, element_size={} bytes, total_bytes={}, algorithm={:?}, mode={:?}",
         cfg.object_type, cfg.elements, cfg.element_size, total_bytes, cfg.data_gen_algorithm, cfg.data_gen_mode
     );
 
-    let data = if cfg.use_controlled {
-        match cfg.data_gen_mode {
-            DataGenMode::Streaming => {
-                debug!(
-                    "Using streaming controlled data: dedup={}, compress={}, chunk_size={}",
-                    cfg.dedup_factor, cfg.compress_factor, cfg.chunk_size
-                );
-                generate_controlled_data_streaming(
-                    total_bytes,
-                    cfg.dedup_factor,
-                    cfg.compress_factor,
-                    cfg.chunk_size,
-                )
-            }
-            DataGenMode::SinglePass => {
-                debug!(
-                    "Using single-pass controlled data: dedup={}, compress={}",
-                    cfg.dedup_factor, cfg.compress_factor
-                );
-                crate::data_gen_alt::generate_controlled_data_alt(
-                    total_bytes,
-                    cfg.dedup_factor,
-                    cfg.compress_factor,
-                    None,
-                )
-                .to_vec()
-            }
-        }
+    let (dedup, compress) = if cfg.use_controlled {
+        (cfg.dedup_factor, cfg.compress_factor)
     } else {
-        debug!("Using generic random data");
-        generate_random_data(total_bytes)
+        (1, 1)
     };
+    let data = generate_controlled_data_alt(total_bytes, dedup, compress, None);
 
     let object = match cfg.object_type {
         ObjectType::Npz => build_npz(cfg.elements, cfg.element_size, &data)?,
@@ -86,7 +59,7 @@ pub fn generate_object(cfg: &Config) -> anyhow::Result<bytes::Bytes> {
              macOS:         brew install hdf5"
         ),
         ObjectType::TfRecord => build_tfrecord(cfg.elements, cfg.element_size, &data)?,
-        ObjectType::Raw => build_raw(&data)?,
+        ObjectType::Raw => data, // as it is, not copied
     };
 
     debug!("Generated payload: {} bytes", object.len());
@@ -94,135 +67,33 @@ pub fn generate_object(cfg: &Config) -> anyhow::Result<bytes::Bytes> {
 }
 
 // =============================================================================
-// generate_random_data — simple pseudo-random fallback (no controlled dedup)
+// Random data in memory of its own, or of the caller
 // =============================================================================
 
-/// Generates a buffer of `size` random bytes using a per-block BASE_BLOCK template
-/// with randomised header/tail bytes.
+/// `size` random bytes that do not compress.
 pub fn generate_random_data(size: usize) -> Vec<u8> {
-    let mut data = vec![0u8; size];
-    for chunk in data.chunks_mut(BLK_SIZE) {
-        let len = chunk.len();
-        chunk.copy_from_slice(&BASE_BLOCK[..len]);
-    }
-
-    let mut rng = rand::rngs::ThreadRng::default();
-    let mut offset = 0;
-    while offset < size {
-        let block_end = std::cmp::min(offset + BLK_SIZE, size);
-        let block_size = block_end - offset;
-
-        if block_size > 0 {
-            let first_len = if block_size >= MOD_SIZE {
-                MOD_SIZE
-            } else {
-                block_size
-            };
-            rng.fill(&mut data[offset..offset + first_len]);
-        }
-
-        if block_size > HALF_BLK {
-            rng.fill(&mut data[block_end - MOD_SIZE..block_end]);
-        }
-
-        offset += BLK_SIZE;
-    }
-
-    data
+    generate_controlled_data_alt(size, 1, 1, None).into()
 }
 
-// =============================================================================
-// fill_controlled_data — in-place generation using the GLOBAL Rayon pool
-// =============================================================================
-
-/// Fill a buffer in-place with controlled random data (dedup/compress).
-///
-/// **CRITICAL**: This uses the global Rayon pool, which means it respects any
-/// `rayon::ThreadPool::install()` context.  Use this when you need to control
-/// which thread pool does the parallel work.
-///
-/// Unlike `generate_data_simple` which allocates a new `Vec<u8>`, this fills
-/// an existing buffer — ideal for streaming workloads with pre-allocated buffers.
+/// Fill the caller's buffer with random data, on the calling thread or, for a large buffer, with
+/// dgen-data's thread pool.
 ///
 /// # Parameters
 /// - `buf`: Mutable buffer to fill with generated data
-/// - `dedup`: Deduplication factor (0 or 1 = no dedup, N = N:1 dedup ratio)
+/// - `dedup`: Deduplication factor (0 or 1 = no dedup, N = N:1 dedup ratio), in blocks of 1 MiB
 /// - `compress`: Compression factor (1 = incompressible, N = N:1 compressible)
 pub fn fill_controlled_data(buf: &mut [u8], dedup: usize, compress: usize) {
-    use std::time::{SystemTime, UNIX_EPOCH};
-
     if buf.is_empty() {
         return;
     }
-
-    let size = buf.len();
-    let block_size = BLK_SIZE;
-    let nblocks = size.div_ceil(block_size);
-
-    let dedup_factor = if dedup == 0 { 1 } else { dedup };
-    let unique_blocks = if dedup_factor > 1 {
-        ((nblocks as f64) / (dedup_factor as f64)).round().max(1.0) as usize
-    } else {
-        nblocks
-    };
-
-    let (f_num, f_den) = if compress > 1 {
-        (compress - 1, compress)
-    } else {
-        (0, 1)
-    };
-    let floor_len = (f_num * block_size) / f_den;
-    let rem = (f_num * block_size) % f_den;
-
-    let const_lens: Vec<usize> = {
-        let mut v = Vec::with_capacity(unique_blocks);
-        let mut err_acc = 0;
-        for _ in 0..unique_blocks {
-            err_acc += rem;
-            if err_acc >= f_den {
-                err_acc -= f_den;
-                v.push(floor_len + 1);
-            } else {
-                v.push(floor_len);
-            }
-        }
-        v
-    };
-
-    let call_entropy = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos() as u64;
-
-    // FILL IN PLACE inside s3dlio's own rayon pool (never rayon's global pool, #297).
-    crate::s3_client::with_rayon_pool(|| {
-        buf.par_chunks_mut(block_size)
-            .enumerate()
-            .for_each(|(i, chunk)| {
-                let unique_block_idx = i % unique_blocks;
-                let seed = (unique_block_idx as u64).wrapping_add(call_entropy);
-                let mut rng = rand::rngs::SmallRng::seed_from_u64(seed);
-
-                let src = &*A_BASE_BLOCK;
-                let len = chunk.len();
-                chunk.copy_from_slice(&src[..len]);
-
-                let const_len = const_lens[unique_block_idx].min(len);
-                chunk[..const_len].fill(0);
-
-                let region_start = const_len;
-                let region_len = len - region_start;
-                let modify_len = region_len.min(MOD_SIZE);
-
-                if modify_len > 0 {
-                    rng.fill(&mut chunk[region_start..region_start + modify_len]);
-                    let second_offset = HALF_BLK.max(region_start);
-                    if second_offset + modify_len <= len {
-                        rng.fill(&mut chunk[second_offset..second_offset + modify_len]);
-                    }
-                }
-            });
-    });
+    let written = dgen_data::DataGenerator::new(GeneratorConfig {
+        size: buf.len(),
+        dedup_factor: dedup.max(1),
+        compress_factor: compress.max(1),
+        ..Default::default()
+    })
+    .fill_chunk(buf);
+    assert_eq!(written, buf.len(), "dgen-data fills the whole buffer");
 }
 
 // =============================================================================
@@ -230,24 +101,14 @@ pub fn fill_controlled_data(buf: &mut [u8], dedup: usize, compress: usize) {
 // Used by streaming_writer.rs
 // =============================================================================
 
-/// Generate a complete object using the streaming DataGenerator.
+/// Generate a complete object. `_chunk_size` is accepted for compatibility and changes nothing.
 pub fn generate_controlled_data_streaming(
     size: usize,
     dedup: usize,
     compress: usize,
-    chunk_size: usize,
+    _chunk_size: usize,
 ) -> Vec<u8> {
-    let generator = DataGenerator::new(None);
-    let mut object_gen = generator.begin_object(size, dedup, compress);
-
-    let mut result = Vec::with_capacity(size);
-    while !object_gen.is_complete() {
-        match object_gen.fill_chunk(chunk_size) {
-            Some(chunk) => result.extend_from_slice(&chunk),
-            None => break,
-        }
-    }
-    result
+    generate_controlled_data_alt(size, dedup, compress, None).into()
 }
 
 /// Thin wrapper around `ObjectGenAlt` providing the `new(seed)` / `begin_object()` API
@@ -359,16 +220,10 @@ impl ObjectGen {
 
     /// Generate all remaining bytes in one call and return them as `Vec<u8>`.
     pub fn fill_remaining(&mut self) -> Vec<u8> {
-        const CHUNK: usize = 32 * 1024 * 1024; // 32 MiB
-        let remaining = self.total_size().saturating_sub(self.position());
-        let mut result = Vec::with_capacity(remaining);
-        while !self.is_complete() {
-            match self.fill_chunk(CHUNK) {
-                Some(chunk) => result.extend_from_slice(&chunk),
-                None => break,
-            }
+        match self.total_size().saturating_sub(self.position()) {
+            0 => Vec::new(),
+            remaining => self.fill_chunk(remaining).unwrap_or_default(),
         }
-        result
     }
 }
 
@@ -398,6 +253,45 @@ mod tests {
         let data = generate_random_data(BLOCK);
         let non_zero = data.iter().filter(|&&b| b != 0).count();
         assert!(non_zero > 0, "Random data should not be all zeros");
+    }
+
+    // -------------------------------------------------------------------------
+    // Data that is asked not to compress does not compress
+    // -------------------------------------------------------------------------
+
+    /// Share of `data` that zstd leaves. It also finds what repeats across blocks.
+    fn left_by_zstd(data: &[u8]) -> f64 {
+        zstd::bulk::compress(data, 1).expect("zstd").len() as f64 / data.len() as f64
+    }
+
+    #[test]
+    fn data_without_a_ratio_does_not_compress() {
+        const LEAST: f64 = 0.99;
+        for size in [16 << 10, BLOCK - 1, BLOCK, BLOCK * 3 + 5] {
+            let mut filled = vec![0u8; size];
+            fill_controlled_data(&mut filled, 1, 1);
+            let config = Config::new_with_defaults(ObjectType::Raw, 1, size, 1, 1);
+            for (name, data) in [
+                ("fill_controlled_data", filled),
+                ("generate_random_data", generate_random_data(size)),
+                (
+                    "generate_object",
+                    generate_object(&config).expect("object").to_vec(),
+                ),
+            ] {
+                assert_eq!(data.len(), size, "{name}");
+                let left = left_by_zstd(&data);
+                assert!(left > LEAST, "{name}, {size} bytes: zstd leaves {left:.3}");
+            }
+        }
+    }
+
+    #[test]
+    fn data_with_a_ratio_of_four_compresses_to_a_quarter() {
+        let mut data = vec![0u8; BLOCK * 2];
+        fill_controlled_data(&mut data, 1, 4);
+        let left = left_by_zstd(&data);
+        assert!((0.24..0.30).contains(&left), "zstd leaves {left:.3}");
     }
 
     // -------------------------------------------------------------------------

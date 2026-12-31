@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+### Fixed — "random" data that compressed 60 to 1, and NPZ files that were all the same
+
+Three places made data with code of their own. All generated data now comes from dgen-data, and that code is gone.
+
+- **`s3-cli put` and `put-many`, Python `put()` and `put_many()` with their default settings, and `fill_controlled_data()`** repeated one block
+  of 4 KiB with at most 64 bytes changed in each: zstd reduced an object of 8 MiB to 1.7% of its size. Storage that compresses looked much
+  faster and larger than it is. The data now does not compress unless `compress_factor` asks for it.
+- **`generate_npz_bytes()`** made the same bytes in every call, so all files of one shape were identical, and storage that
+  deduplicates kept one of them. Every file now has data of its own.
+- `dedup_factor` counts in blocks of 1 MiB everywhere (`fill_controlled_data()`: 4 KiB before).
+- `data_gen_mode`, `data_gen_algorithm` and `chunk_size` are still accepted; they made no other data and now have no effect.
+- Removed: the constants `BASE_BLOCK`, `A_BASE_BLOCK`, `HALF_BLK` and `MOD_SIZE`, and the dependencies `rand_xoshiro` and `rand_pcg`.
+
 ### Changed — dgen-data 0.4.1 makes the generated data
 
 - Generated data costs far less CPU, and many processes share the threads that are of use instead of each starting one for every
