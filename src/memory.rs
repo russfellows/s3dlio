@@ -584,6 +584,24 @@ pub(crate) fn address_is_page_aligned(ptr: *const u8) -> bool {
     (ptr as usize).is_multiple_of(page_size())
 }
 
+/// A warning the caller must see: to `tracing` where something takes WARN, else one line on
+/// stderr (a program, a Python one above all, that set up no logging would hear nothing). Written
+/// with a raw `write(2)`, as the fork warning is: no lock that a fork could have left held.
+fn warn_visibly(message: &str) {
+    if tracing::enabled!(tracing::Level::WARN) {
+        tracing::warn!("{message}");
+        return;
+    }
+    let line = format!("s3dlio: warning: {message}\n");
+    #[cfg(unix)]
+    {
+        // SAFETY: a plain write of a live buffer to fd 2; a failure is ignored.
+        let _ = unsafe { libc::write(2, line.as_ptr().cast(), line.len()) };
+    }
+    #[cfg(not(unix))]
+    eprint!("{line}");
+}
+
 /// What to do with memory of the CALLER's that does not start on a page, where a `direct://`
 /// transfer of it needs a copy: `S3DLIO_DIRECT_IO_UNALIGNED` =
 /// `warn` (default), `allow` or `error`.
@@ -618,9 +636,9 @@ impl UnalignedPolicy {
         Self::parse(&raw).unwrap_or_else(|| {
             static REPORTED: AtomicBool = AtomicBool::new(false);
             if !REPORTED.swap(true, Ordering::Relaxed) {
-                tracing::warn!(
+                warn_visibly(&format!(
                     "{ENV_DIRECT_IO_UNALIGNED}={raw:?} is not warn, allow or error: using warn"
-                );
+                ));
             }
             Self::default()
         })
@@ -674,12 +692,12 @@ pub fn check_caller_buffer(
         UnalignedPolicy::Allow => {}
         UnalignedPolicy::Warn => {
             if !REPORTED.swap(true, Ordering::Relaxed) {
-                tracing::warn!(
+                warn_visibly(&format!(
                     "{what}: the caller's buffer does not start on a page ({len} bytes): a \
                      direct:// transfer of it needs a copy. s3dlio.aligned_buffer(size) gives a \
                      buffer that does not. {ENV_DIRECT_IO_UNALIGNED}=allow silences this, \
                      =error refuses such buffers. Reported once per process."
-                );
+                ));
             }
         }
         UnalignedPolicy::Error => {

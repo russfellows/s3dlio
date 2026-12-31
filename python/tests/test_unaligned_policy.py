@@ -71,3 +71,53 @@ def test_the_connectors_own_buffer_is_never_refused(tmp_path):
         assert done.returncode == 0, done.stderr
         with open(target, "rb") as f:
             assert f.read() == b"x" * 100000
+
+
+@pytest.mark.parametrize("logging", ["", "s3dlio.init_logging('warn')\n"])
+def test_the_default_policy_warns_once_with_and_without_logging(tmp_path, logging):
+    """`warn` must be seen by a program that never called init_logging()."""
+    path = os.environ.get("S3DLIO_TEST_DIR", str(tmp_path))
+    with tempfile.TemporaryDirectory(dir=path) as scratch:
+        program = (
+            "import s3dlio\n"
+            + logging
+            + "view = memoryview(s3dlio.aligned_buffer(100001)).cast('B')[1:]\n"
+            + f"s3dlio.put_bytes('direct://{scratch}/a', view)\n"
+            + f"s3dlio.put_bytes('direct://{scratch}/b', view)\n"
+        )
+        env = dict(os.environ)
+        env.pop("S3DLIO_DIRECT_IO_UNALIGNED", None)
+        env.pop("RUST_LOG", None)
+        done = subprocess.run(
+            [sys.executable, "-c", program], env=env, capture_output=True, text=True
+        )
+        assert done.returncode == 0, done.stderr
+        said = (done.stdout + done.stderr).count("does not start on a page")
+        assert said == 1, done.stdout + done.stderr
+
+
+def test_upload_generated_objects_and_checkpoints_pass_under_error(tmp_path):
+    """What s3dlio reads, generates and builds itself is never refused. In a process of its own,
+    because a store reads the policy when it is made."""
+    path = os.environ.get("S3DLIO_TEST_DIR", str(tmp_path))
+    with tempfile.TemporaryDirectory(dir=path) as scratch:
+        with open(os.path.join(scratch, "source.bin"), "wb") as f:
+            f.write(b"q" * 5000)
+        program = f"""
+import s3dlio
+base = 'direct://{scratch}'
+s3dlio.upload(['{scratch}/source.bin'], base + '/up/')
+for kind in ['zeros', 'npz', 'tfrecord', 'raw']:
+    s3dlio.put(base + '/gen-' + kind + '/', 3, size=100001, object_type=kind)
+    s3dlio.put(base + '/gen1-' + kind + '/', 1, size=7, object_type=kind)
+data = s3dlio.aligned_buffer(10000)
+for name, threshold in [('small', 1 << 30), ('large', 1)]:
+    store = s3dlio.PyCheckpointStore(base + '/' + name, multipart_threshold=threshold)
+    store.save(1, 1, 'test', data)
+    assert bytes(store.load_latest()) == bytes(data)
+"""
+        env = dict(os.environ, S3DLIO_DIRECT_IO_UNALIGNED="error")
+        done = subprocess.run(
+            [sys.executable, "-c", program], env=env, capture_output=True, text=True
+        )
+        assert done.returncode == 0, done.stderr
