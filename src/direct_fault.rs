@@ -33,6 +33,16 @@ pub(crate) enum Action {
     CapEvery(usize),
     /// Set the file's length, once, before the call: a file that shrinks or grows mid-transfer.
     SetLen(u64),
+    /// Change nothing; record each call's buffer, length and offset.
+    Watch,
+}
+
+/// One watched call.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Call {
+    pub(crate) addr: usize,
+    pub(crate) len: usize,
+    pub(crate) offset: u64,
 }
 
 /// Which calls a fault applies to, by the file offset of the call.
@@ -50,6 +60,7 @@ struct Fault {
     at: At,
     action: Action,
     hits: Arc<AtomicUsize>,
+    calls: Arc<Mutex<Vec<Call>>>,
 }
 
 static FAULTS: Mutex<Vec<Fault>> = Mutex::new(Vec::new());
@@ -65,12 +76,21 @@ fn faults() -> std::sync::MutexGuard<'static, Vec<Fault>> {
 pub(crate) struct Armed {
     id: usize,
     hits: Arc<AtomicUsize>,
+    calls: Arc<Mutex<Vec<Call>>>,
 }
 
 impl Armed {
     /// How many calls the fault applied to.
     pub(crate) fn hits(&self) -> usize {
         self.hits.load(Ordering::SeqCst)
+    }
+
+    /// The calls an [`Action::Watch`] saw.
+    pub(crate) fn calls(&self) -> Vec<Call> {
+        self.calls
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 }
 
@@ -83,6 +103,7 @@ impl Drop for Armed {
 pub(crate) fn arm(path: &Path, op: Op, at: At, action: Action) -> Armed {
     let id = NEXT.fetch_add(1, Ordering::SeqCst);
     let hits = Arc::new(AtomicUsize::new(0));
+    let calls = Arc::new(Mutex::new(Vec::new()));
     faults().push(Fault {
         id,
         path: path.to_path_buf(),
@@ -90,8 +111,9 @@ pub(crate) fn arm(path: &Path, op: Op, at: At, action: Action) -> Armed {
         at,
         action,
         hits: Arc::clone(&hits),
+        calls: Arc::clone(&calls),
     });
-    Armed { id, hits }
+    Armed { id, hits, calls }
 }
 
 /// Before an O_DIRECT open of `path`.
@@ -109,7 +131,13 @@ pub(crate) fn on_open(path: &Path) -> io::Result<()> {
 
 /// Before an O_DIRECT read or write of `len` bytes at `offset`; returns the most bytes a read
 /// may report back.
-pub(crate) fn on_io(file: &File, op: Op, offset: u64, len: usize) -> io::Result<usize> {
+pub(crate) fn on_io(
+    file: &File,
+    op: Op,
+    offset: u64,
+    addr: usize,
+    len: usize,
+) -> io::Result<usize> {
     let list = faults();
     if list.is_empty() {
         return Ok(len);
@@ -130,6 +158,11 @@ pub(crate) fn on_io(file: &File, op: Op, offset: u64, len: usize) -> io::Result<
         let first = fault.hits.fetch_add(1, Ordering::SeqCst) == 0;
         match fault.action {
             Action::Fail(errno) => return Err(io::Error::from_raw_os_error(errno)),
+            Action::Watch => fault
+                .calls
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(Call { addr, len, offset }),
             Action::SetLen(new_len) if first => std::fs::OpenOptions::new()
                 .write(true)
                 .open(&fault.path)?

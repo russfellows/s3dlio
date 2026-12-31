@@ -393,8 +393,13 @@ fn write_all_at(file: &std::fs::File, buf: &[u8], offset: u64) -> std::io::Resul
         let at = offset + done as u64;
         check_direct_alignment(rest.as_ptr() as usize, rest.len(), at)?;
         #[cfg(test)]
-        let most =
-            crate::direct_fault::on_io(file, crate::direct_fault::Op::Write, at, rest.len())?;
+        let most = crate::direct_fault::on_io(
+            file,
+            crate::direct_fault::Op::Write,
+            at,
+            rest.as_ptr() as usize,
+            rest.len(),
+        )?;
         let written = file.write_at(rest, at);
         #[cfg(test)]
         let written = written.map(|n| n.min(most));
@@ -692,6 +697,52 @@ async fn read_range_buffered(path: &Path, offset: u64, length: Option<u64>) -> R
     .await?
 }
 
+/// Read `want` bytes at `offset` straight into `window`, whose address and file offset are
+/// aligned: the whole blocks with no copy, a last partial block through one aligned block.
+/// Returns the bytes read; fewer than `want` only if the file ended.
+///
+/// # Safety
+/// `file` is an O_DIRECT file (or a plain one) and `want <= window.len()`.
+#[cfg(unix)]
+unsafe fn read_into_window(
+    file: &std::fs::File,
+    offset: u64,
+    window: &mut [u8],
+    want: usize,
+    alignment: usize,
+) -> Result<usize> {
+    use crate::direct_bounce::SendPtr;
+    debug_assert!(want <= window.len());
+    let whole = round_down(want, alignment);
+    if whole > 0 {
+        // SAFETY: `window` holds at least `want >= whole` bytes.
+        let got = unsafe { read_until(file, SendPtr(window.as_mut_ptr()), whole, offset, whole)? };
+        if got < whole {
+            return Ok(got);
+        }
+    }
+    let tail = want - whole;
+    if tail == 0 {
+        return Ok(want);
+    }
+    let mut block = AlignedBuf::new(alignment, alignment)?;
+    // SAFETY: `block` holds `alignment` bytes.
+    let got = unsafe {
+        read_until(
+            file,
+            SendPtr(block.as_mut_ptr()),
+            alignment,
+            offset + whole as u64,
+            tail,
+        )?
+    }
+    .min(tail);
+    // SAFETY: pread wrote the first `got` bytes of `block`.
+    window[whole..whole + got]
+        .copy_from_slice(unsafe { std::slice::from_raw_parts(block.as_ptr(), got) });
+    Ok(whole + got)
+}
+
 /// The error of a read that found less than the file held when it was asked for.
 fn shrank(got: u64, expected: u64) -> std::io::Error {
     std::io::Error::new(
@@ -736,7 +787,13 @@ pub(crate) fn pread_raw(
     use std::os::fd::AsRawFd;
     check_direct_alignment(buf.0 as usize, len, offset)?;
     #[cfg(test)]
-    let most = crate::direct_fault::on_io(file, crate::direct_fault::Op::Read, offset, len)?;
+    let most = crate::direct_fault::on_io(
+        file,
+        crate::direct_fault::Op::Read,
+        offset,
+        buf.0 as usize,
+        len,
+    )?;
     loop {
         // SAFETY: the caller guarantees `buf` is valid for `len` bytes of writes.
         let n = unsafe {
@@ -1679,10 +1736,7 @@ impl ConfigurableFileSystemObjectStore {
     /// Read a file range through an aligned buffer. The request is clamped to the file, as on
     /// `file://`: an offset at or past the end is empty, a length past the end stops there.
     ///
-    /// **v0.9.9 Enhancement**: Uses buffer pool to eliminate allocation churn
-    /// - Borrows aligned buffer from pool (reused across operations)
-    /// - Returns only requested subrange (minimal copy vs full buffer copy)
-    /// - Returns buffer to pool for future reuse
+    /// The result is a slice of an aligned buffer of its own, read into once: no copy.
     async fn try_read_range_direct(
         &self,
         path: &Path,
@@ -1701,10 +1755,12 @@ impl ConfigurableFileSystemObjectStore {
 
     /// [`try_read_range_direct`](Self::try_read_range_direct), optionally into a caller window.
     ///
-    /// With `*window == Some(w)` the requested bytes are copied into the START of `w` (the one
-    /// O_DIRECT bounce copy: the aligned read buffer, pooled or owned, to an unaligned
-    /// destination) and the result is `Filled(n)`; `w` is put back into `*window` whatever the
-    /// outcome, success or error. With `None` the result is `Bytes`.
+    /// With `*window == Some(w)` the requested bytes go to the START of `w` and the result is
+    /// `Filled(n)`; `w` is put back into `*window` whatever the outcome, success or error. If
+    /// `w` and `offset` are aligned they are read straight into `w`
+    /// ([`read_into_window`]), otherwise through an aligned buffer and copied.
+    ///
+    /// With `None` the result is `Bytes`: a slice of the aligned buffer that was read into.
     #[cfg(unix)]
     async fn try_read_range_direct_into(
         &self,
@@ -1741,37 +1797,42 @@ impl ConfigurableFileSystemObjectStore {
             .checked_next_multiple_of(self.alignment())
             .ok_or_else(too_big)?;
 
-        // Choose the path by the REQUIRED size, BEFORE taking anything from the pool (v0.9.9+).
-        // A range that fits a pooled buffer borrows one: an RAII lease, which (with its permit)
-        // goes back to the pool when dropped, on every exit including cancellation. A larger
-        // range cannot use a pooled buffer at all: it takes only a private-allocation permit
-        // (separate from the pooled permits, so oversized reads are bounded in number but neither
-        // hold an unused 64 MiB pool buffer nor starve the reads that fit) and allocates its own
-        // buffer. Without a pool, a fresh buffer is allocated as before.
+        // A window that is aligned (and whose offset is) is read into directly: no buffer here.
+        let straight = window.as_ref().is_some_and(|w| {
+            (w.as_ptr() as usize).is_multiple_of(self.alignment())
+                && offset.is_multiple_of(alignment)
+        });
+
+        // Choose the buffer by the REQUIRED size, BEFORE taking anything from the pool
+        // (v0.9.9+). A range that will be returned as `Bytes` gets a buffer of its own, which
+        // the result then is: no copy. One that is larger than a pooled buffer also takes a
+        // private-allocation permit (separate from the pooled permits, so oversized reads are
+        // bounded in number and do not starve the others). The pool itself serves only as the
+        // bounce buffer for a window that cannot be read into.
         let mut lease: Option<crate::memory::PooledBuf> = None;
         let mut own: Option<AlignedBuf> = None;
         let mut private_permit: Option<tokio::sync::OwnedSemaphorePermit> = None;
-        match &self.config.buffer_pool {
-            Some(pool) if aligned_length <= pool.buffer_len() => {
-                let buf = pool.take().await?;
-                // A pool built with a smaller alignment than a page cannot take a direct read.
-                if check_direct_alignment(buf.as_ptr() as usize, 0, 0).is_ok() {
-                    lease = Some(buf);
-                } else {
-                    drop(buf);
-                    own = Some(AlignedBuf::new(aligned_length, self.alignment())?);
+        if !straight {
+            match &self.config.buffer_pool {
+                Some(pool) if aligned_length > pool.buffer_len() => {
+                    trace!(
+                        "Range of {} bytes exceeds the pool buffer size ({}): private allocation",
+                        aligned_length,
+                        pool.buffer_len()
+                    );
+                    private_permit = Some(pool.acquire_private().await?);
                 }
+                Some(pool) if window.is_some() => {
+                    let buf = pool.take().await?;
+                    // A pool built with a smaller alignment than a page cannot take a direct
+                    // read.
+                    if check_direct_alignment(buf.as_ptr() as usize, 0, 0).is_ok() {
+                        lease = Some(buf);
+                    }
+                }
+                _ => {}
             }
-            Some(pool) => {
-                trace!(
-                    "Range of {} bytes exceeds the pool buffer size ({}): private allocation",
-                    aligned_length,
-                    pool.buffer_len()
-                );
-                private_permit = Some(pool.acquire_private().await?);
-                own = Some(AlignedBuf::new(aligned_length, self.alignment())?);
-            }
-            None => {
+            if lease.is_none() {
                 own = Some(AlignedBuf::new(aligned_length, self.alignment())?);
             }
         }
@@ -1785,6 +1846,7 @@ impl ConfigurableFileSystemObjectStore {
             let path = path.to_owned();
             let direct = self.config.direct_io;
             let want_len = usize::try_from(read_length).map_err(|_| too_big())?;
+            let block = self.alignment();
             // The caller's window (if any) travels into the blocking task and comes back with
             // its result, so it survives an error and a retry can use it.
             let mut win = window.take();
@@ -1804,6 +1866,24 @@ impl ConfigurableFileSystemObjectStore {
                         // What the file holds now (it may have changed since it was clamped).
                         let now = file.metadata()?.len().saturating_sub(offset);
                         let want = usize::try_from(now).map_or(want_len, |now| want_len.min(now));
+                        if straight {
+                            let Some(w) = win.as_mut() else {
+                                bail!("internal error: the range window was lost");
+                            };
+                            if want > w.len() {
+                                bail!(
+                                    "range read of {want} bytes does not fit a window of {}",
+                                    w.len()
+                                );
+                            }
+                            // SAFETY: `want <= w.len()`.
+                            let n = unsafe { read_into_window(&file, offset, w, want, block)? };
+                            // Never short data: the file shrank while it was being read.
+                            if n < want {
+                                return Err(shrank(n as u64, want as u64).into());
+                            }
+                            return Ok(RangeRead::Filled(n));
+                        }
                         let ptr = match (own.as_mut(), lease.as_deref_mut()) {
                             (Some(o), _) => o.as_mut_ptr(),
                             (None, Some(l)) => l.as_mut_ptr(),
@@ -1828,12 +1908,8 @@ impl ConfigurableFileSystemObjectStore {
                         let start = offset_adjustment.min(bytes_read);
                         let end = start.saturating_add(want).min(bytes_read);
                         if let Some(w) = win.as_mut() {
-                            // The caller's window (the range engine's segment of its master
-                            // buffer): the O_DIRECT bounce copy, made ONCE, straight from the
-                            // aligned read buffer (pooled or owned) into the window. An unaligned
-                            // destination cannot be read into with O_DIRECT, so this copy cannot
-                            // be avoided. (No intermediate buffer: it used to be pool -> fresh
-                            // BytesMut -> window.)
+                            // A window that is not aligned cannot be read into with O_DIRECT:
+                            // one copy, straight from the aligned read buffer.
                             let n = end - start;
                             if n > w.len() {
                                 bail!(
@@ -1848,27 +1924,16 @@ impl ConfigurableFileSystemObjectStore {
                             });
                             return Ok(RangeRead::Filled(n));
                         }
-                        if let Some(buf) = own.take() {
-                            // Rule #1 (zero copy): an owned (non-pooled) aligned buffer is not going
-                            // back to any pool, so the result IS a slice of it (`[start, end)` was
-                            // written by pread); it is freed when the last `Bytes` view drops. The
-                            // private-allocation permit is released on return as for any GET result
-                            // (the caller owns the memory from here on).
-                            return Ok(RangeRead::Bytes(Bytes::from_owner(AlignedBytes {
-                                buf,
-                                start,
-                                len: end - start,
-                            })));
-                        }
-                        // Pooled buffer: it must go back to the pool, so the subrange is copied out
-                        // (the one unavoidable copy of the bounded-pool design: the pool buffer is
-                        // reused for the next read, so handing it out would drain the pool).
-                        let mut out = crate::memory::page_bytes_mut(end - start);
-                        // SAFETY: `[start, end)` is inside `[0, bytes_read)`, which pread initialised.
-                        out.extend_from_slice(unsafe {
-                            std::slice::from_raw_parts(ptr.add(start), end - start)
-                        });
-                        Ok(RangeRead::Bytes(out.freeze()))
+                        // The result IS a slice of the buffer that was read into (`[start, end)`
+                        // was written by pread); it is freed when the last `Bytes` view drops.
+                        let Some(buf) = own.take() else {
+                            bail!("internal error: a range result has no buffer of its own");
+                        };
+                        Ok(RangeRead::Bytes(Bytes::from_owner(AlignedBytes {
+                            buf,
+                            start,
+                            len: end - start,
+                        })))
                     })();
                     drop(own);
                     drop(lease);
@@ -1892,11 +1957,10 @@ impl ConfigurableFileSystemObjectStore {
         Err(direct_unsupported())
     }
 
-    /// The `O_DIRECT` range-engine download (unix): O_DIRECT needs an aligned destination, and
-    /// the engine's master buffer is not aligned, so each range is read into an aligned buffer
-    /// (pooled or owned) and copied ONCE into its window of the master buffer: the O_DIRECT
-    /// bounce copy for unaligned memory, unavoidable and made exactly once (no intermediate
-    /// `Bytes`). A failed O_DIRECT read fails the download with that error (#318).
+    /// The `O_DIRECT` range-engine download (unix). The engine's ranges are whole blocks and its
+    /// master buffer starts on a page, so every range is read straight into its window of the
+    /// result; only a last partial block is copied. A failed O_DIRECT read fails the download
+    /// with that error (#318).
     #[cfg(unix)]
     async fn o_direct_range_download(
         &self,
@@ -1973,7 +2037,16 @@ impl ConfigurableFileSystemObjectStore {
             self.config.range_engine.min_split_size / (1024 * 1024)
         );
 
-        let engine = RangeEngine::new(self.config.range_engine.clone());
+        let mut engine_config = self.config.range_engine.clone();
+        if self.config.direct_io {
+            // Whole blocks, so that every range can be read straight into the result.
+            engine_config.chunk_size = engine_config
+                .chunk_size
+                .max(1)
+                .checked_next_multiple_of(self.alignment())
+                .unwrap_or(engine_config.chunk_size);
+        }
+        let engine = RangeEngine::new(engine_config);
 
         let (bytes, stats) = if self.config.direct_io {
             self.o_direct_range_download(&engine, uri, object_size)
@@ -2761,7 +2834,7 @@ mod oversized_range_admission_tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn a_read_that_fits_still_borrows_a_pooled_buffer() {
+    async fn a_read_that_fits_takes_nothing_from_the_pool() {
         let dir = scratch();
         let file = dir.path().join("fits.dat");
         let data = pattern(BUF, 3);
@@ -2784,8 +2857,8 @@ mod oversized_range_admission_tests {
         );
         assert_eq!(
             pool.capacity(),
-            CAP - 1,
-            "a fitting read must lease a pooled buffer"
+            CAP,
+            "a fitting read reads into the buffer it returns, not a pooled one"
         );
         assert_eq!(
             pool.private_available(),

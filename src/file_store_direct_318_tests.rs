@@ -7,7 +7,7 @@
 //! OS error, and everything the fallback used to cover up works with O_DIRECT itself.
 
 use super::*;
-use crate::direct_fault::{arm, Action, At, Op};
+use crate::direct_fault::{arm, Action, At, Call, Op};
 use crate::file_store::FileSystemObjectStore;
 
 const MIB: usize = 1024 * 1024;
@@ -752,5 +752,61 @@ async fn every_result_starts_on_a_page() {
             .unwrap();
         kept.push(part.clone());
         check(part, &data[PAGE..PAGE + 100], "buffered range");
+    }
+}
+
+/// The range engine reads into the object it returns; only a last partial page goes through a
+/// block of its own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_range_engine_reads_straight_into_the_result() {
+    let Some(dir) = odirect_dir() else { return };
+    let path = dir.path().join("engine.bin");
+    let data = pattern(5 * MIB + 7);
+    std::fs::write(&path, &data).unwrap();
+    let mut config = FileSystemConfig::direct_io();
+    config.enable_range_engine = true;
+    config.range_engine.min_split_size = MIB as u64;
+    // Not a multiple of the page: the store makes it one.
+    config.range_engine.chunk_size = MIB + 100;
+    let store = ConfigurableFileSystemObjectStore::new(config);
+    let watch = arm(&path, Op::Read, At::Any, Action::Watch);
+    let got = store.get(&uri(&path)).await.unwrap();
+    assert!(got == data);
+    let calls = watch.calls();
+    assert!(calls.len() >= 5, "{} reads", calls.len());
+    let base = got.as_ptr() as usize;
+    let (into_result, elsewhere): (Vec<&Call>, Vec<&Call>) = calls
+        .iter()
+        .partition(|c| c.addr >= base && c.addr + c.len <= base + got.len());
+    assert!(
+        into_result
+            .iter()
+            .all(|c| c.addr - base == c.offset as usize),
+        "each read goes to its own place in the result"
+    );
+    assert_eq!(elsewhere.len(), 1, "one tail block: {elsewhere:?}");
+    assert_eq!(elsewhere[0].len, PAGE);
+}
+
+/// A range read returns the buffer the kernel wrote, also on a store that has a buffer pool.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_range_read_returns_the_buffer_it_read_into() {
+    let Some(dir) = odirect_dir() else { return };
+    let path = dir.path().join("range.bin");
+    let data = pattern(3 * MIB);
+    std::fs::write(&path, &data).unwrap();
+    let store = store();
+    assert!(store.config.buffer_pool.is_some(), "the store has a pool");
+    for skew in [0, 1] {
+        let watch = arm(&path, Op::Read, At::Any, Action::Watch);
+        let offset = PAGE + skew;
+        let got = store
+            .get_range(&uri(&path), offset as u64, Some(MIB as u64))
+            .await
+            .unwrap();
+        assert!(got == data[offset..offset + MIB]);
+        let calls = watch.calls();
+        assert_eq!(calls.len(), 1, "{calls:?}");
+        assert_eq!(got.as_ptr() as usize, calls[0].addr + skew, "no copy");
     }
 }
