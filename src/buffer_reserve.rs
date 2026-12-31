@@ -24,7 +24,7 @@ use crate::constants::{
     ENV_BUFFER_RESERVE_MB, HUGE_PAGE_BYTES, RESERVE_IDLE_SECS, RESERVE_LIMIT_BYTES,
     RESERVE_MAX_BYTES, RESERVE_MEMORY_SHARE, RESERVE_MIN_BYTES, RESERVE_SHARDS, RESERVE_SWEEP_SECS,
 };
-use std::alloc::{alloc, dealloc, Layout};
+use crate::memory::{aligned_alloc, aligned_free};
 use std::cell::Cell;
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -78,10 +78,6 @@ impl Class {
         }
     }
 
-    fn layout(self) -> Layout {
-        // SAFETY: the alignment is a power of two and the size is at most `MAX_BYTES`.
-        unsafe { Layout::from_size_align_unchecked(self.bytes, self.align()) }
-    }
 }
 
 struct Idle {
@@ -95,8 +91,8 @@ unsafe impl Send for Idle {}
 
 impl Idle {
     fn free(self) {
-        // SAFETY: allocated with this class's layout, and owned by this entry.
-        unsafe { dealloc(self.ptr.as_ptr(), self.class.layout()) };
+        // SAFETY: allocated with this class's size and alignment, and owned by this entry.
+        unsafe { aligned_free(self.ptr, self.class.bytes, self.class.align()) };
     }
 }
 
@@ -342,8 +338,7 @@ fn memory_bytes() -> usize {
 
 /// A new allocation of `class`, huge pages asked for the `len` bytes that will be used.
 pub(crate) fn allocate(class: Class, len: usize) -> Option<NonNull<u8>> {
-    // SAFETY: a class is never empty.
-    let ptr = NonNull::new(unsafe { alloc(class.layout()) })?;
+    let ptr = aligned_alloc(class.bytes, class.align(), false)?;
     if class.align() == HUGE_PAGE_BYTES {
         crate::memory::advise_huge_pages(ptr.as_ptr(), len);
     }

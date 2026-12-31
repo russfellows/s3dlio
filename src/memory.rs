@@ -45,6 +45,68 @@ use crate::buffer_reserve::{self, limit_bytes, Class, RESERVE};
 use crate::constants::{DEFAULT_PAGE_SIZE, HUGE_PAGE_BYTES, HUGE_PAGE_MIN_BYTES};
 use crate::s3_client::global_rt_handle;
 
+/// `bytes` of memory aligned to `align`, from an ordinary `malloc` with room to align inside it.
+///
+/// Not `memalign`: glibc raises its `mmap` threshold to the size of a freed mapped block, so that
+/// the next of that size comes from its arenas, already faulted in. An aligned request asks for
+/// more (size plus alignment) than the block it leaves behind to free, so the threshold never
+/// reaches it: every large buffer was mapped, faulted page by page and unmapped again. A `Vec`
+/// (a plain `malloc`) is reused, and this is one.
+///
+/// Returns `None` when there is no memory. `bytes` must not be 0. Free with [`aligned_free`].
+pub(crate) fn aligned_alloc(bytes: usize, align: usize, zeroed: bool) -> Option<NonNull<u8>> {
+    let (layout, padded) = raw_layout(bytes, align)?;
+    // SAFETY: `layout` has a non-zero size.
+    let base = NonNull::new(unsafe {
+        if zeroed {
+            alloc_zeroed(layout)
+        } else {
+            alloc(layout)
+        }
+    })?;
+    if !padded {
+        return Some(base);
+    }
+    // SAFETY: `layout` has `align` bytes more than `bytes`, and `base` is at least pointer
+    // aligned, so the next multiple of `align` past a pointer's room is inside them.
+    unsafe {
+        let past = base.as_ptr().add(size_of::<*mut u8>());
+        let ptr = past.add(past.align_offset(align));
+        ptr.cast::<*mut u8>().sub(1).write(base.as_ptr());
+        NonNull::new(ptr)
+    }
+}
+
+/// # Safety
+/// `ptr` came from [`aligned_alloc`] with these `bytes` and `align`, and is not used again.
+pub(crate) unsafe fn aligned_free(ptr: NonNull<u8>, bytes: usize, align: usize) {
+    let Some((layout, padded)) = raw_layout(bytes, align) else {
+        return; // no such allocation was ever made
+    };
+    // SAFETY: a padded block keeps its start just before `ptr`; `layout` is the one it was
+    // allocated with.
+    unsafe {
+        let base = if padded {
+            ptr.as_ptr().cast::<*mut u8>().sub(1).read()
+        } else {
+            ptr.as_ptr()
+        };
+        dealloc(base, layout);
+    }
+}
+
+/// What is asked of the allocator for `bytes` aligned to `align`, and whether it is padded.
+/// Alignments `malloc` gives by itself need nothing.
+fn raw_layout(bytes: usize, align: usize) -> Option<(Layout, bool)> {
+    if align <= 2 * size_of::<usize>() {
+        return Layout::from_size_align(bytes, align).ok().map(|l| (l, false));
+    }
+    let size = bytes.checked_add(align)?;
+    Layout::from_size_align(size, align_of::<usize>())
+        .ok()
+        .map(|l| (l, true))
+}
+
 /// Aligned memory buffer suitable for O_DIRECT I/O and zero-copy operations
 ///
 /// This buffer is allocated with specific alignment requirements (typically 4096 bytes)
@@ -141,9 +203,7 @@ impl AlignedBuf {
                 init: OnceLock::from(()),
             });
         }
-        // SAFETY: `layout` has a non-zero size.
-        let raw_ptr = unsafe { alloc(layout) };
-        let ptr = NonNull::new(raw_ptr).ok_or(err)?;
+        let ptr = aligned_alloc(len, align, false).ok_or(err)?;
         Ok(Self {
             ptr,
             len,
@@ -175,8 +235,7 @@ impl AlignedBuf {
         if len == 0 {
             return Self::new(0, align);
         }
-        // SAFETY: `layout` has a non-zero size.
-        let ptr = NonNull::new(unsafe { alloc_zeroed(layout) }).ok_or(err)?;
+        let ptr = aligned_alloc(len, align, true).ok_or(err)?;
         Ok(Self {
             ptr,
             len,
@@ -251,10 +310,8 @@ impl Drop for AlignedBuf {
             }
         }
         if self.layout.size() != 0 {
-            // SAFETY: allocated with exactly this layout.
-            unsafe {
-                dealloc(self.ptr.as_ptr(), self.layout);
-            }
+            // SAFETY: allocated with this size and alignment, and dropped once.
+            unsafe { aligned_free(self.ptr, self.layout.size(), self.layout.align()) };
         }
     }
 }
