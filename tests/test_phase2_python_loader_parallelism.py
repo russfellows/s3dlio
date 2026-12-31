@@ -37,6 +37,7 @@ import tempfile
 import time
 from pathlib import Path
 
+import pytest
 import s3dlio
 
 
@@ -53,6 +54,12 @@ def create_test_files(root: Path) -> list[str]:
         p.write_bytes(bytes([i & 0xFF]) * BYTES_PER_ITEM)
         uris.append(f"file://{p.resolve()}")
     return uris
+
+
+@pytest.fixture
+def uris(tmp_path: Path) -> list[str]:
+    """The files, when pytest runs this file (`main` makes its own)."""
+    return create_test_files(tmp_path)
 
 
 def test_full_iteration_delivers_all_items(uris: list[str]) -> None:

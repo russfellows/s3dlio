@@ -1430,7 +1430,10 @@ pub(crate) mod issue173_worker_reentrancy_tests {
     #[test]
     fn host_form_store_creation_from_global_worker_does_not_deadlock() {
         // for_endpoint insists on credentials being present; they are never
-        // used because no request is made.
+        // used because no request is made. Other tests change them too.
+        let _guard = crate::test_env::lock();
+        let _env =
+            crate::test_env::EnvRestore::capture(&["AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY"]);
         std::env::set_var("AWS_ACCESS_KEY_ID", "test-key");
         std::env::set_var("AWS_SECRET_ACCESS_KEY", "test-secret");
         let got = run_with_watchdog("hostform", || {

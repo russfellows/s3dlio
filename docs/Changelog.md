@@ -30,6 +30,13 @@ schemes now use `put_bytes`, whatever the size. New test: `python/tests/test_dli
 Its `__aiter__` returned a loader instead of an iterator. An unused Rust class of the same name, which Python could not reach, is
 gone. `create_async_loader()` remains the loader to use.
 
+### Tests
+
+- `tests/test_phase2_python_loader_parallelism.py` also runs under pytest, and `python/tests/test_zero_copy_core.py` no longer leaves
+  modules behind that are bound to its stand-in for `torch` (#305).
+- `host_form_store_creation_from_global_worker_does_not_deadlock` takes the lock of the tests that change environment variables: now and
+  then another test removed the credentials it had just set.
+
 ## Version 0.10.4 — 2026-12-18 — Bug fixes and safeguards: `AWS_S3_ADDRESSING_STYLE` applies to every S3 request (#315); a recursive delete needs `--force` or a `*` (#227, behavior change); Python `create_direct_filesystem_writer` uses O_DIRECT (#311)
 
 ### Fixed — `AWS_S3_ADDRESSING_STYLE` now applies to every S3 request (#315)
