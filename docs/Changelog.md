@@ -125,7 +125,7 @@ Three places made data with code of their own. All generated data now comes from
 - Generated data costs far less CPU, and many processes share the threads that are of use instead of each starting one for every
   CPU. Calls below 32 MiB run on the calling thread. Set `DGEN_THREADS` for another number of threads; `threads=` with more than 1
   and `S3DLIO_RT_THREADS` no longer have an effect on it (`threads=1` still means one).
-- **The same seed gives other bytes than before** (`Generator(seed=...)`, `generate_controlled_data_alt`), and data with a compression
+- **The same seed gives other bytes than before**, still the same in every run: the new generator is faster, and neighboring seeds no longer share data (`Generator(seed=...)`, `generate_controlled_data_alt`), and data with a compression
   factor above 1 has another layout: every 4 KiB has the ratio.
 - **A streaming `Generator` in a forked process uses several threads again** (#297). It was limited to one if the parent had used a
   generator too, because dgen-data's threads did not survive a fork; they are now started anew. Test:
@@ -184,7 +184,7 @@ with `get()` on `direct://`:
 
 - Rust, default features: 2137 passed, 0 failed, 60 ignored with the files on XFS; the library and direct I/O tests on ext4: 1175 passed, 0 failed.
   `cargo fmt --check`, clippy (`--all-targets -D warnings`), `cargo check --features full-backends`.
-- Python 3.13, wheel from `build_pyo3.sh`, 16 test files at a time: 1724 passed, 1 failed; that one measures CPU time and passes alone (6 of 6 runs).
+- Python 3.13, wheel from `build_pyo3.sh`, 16 test files at a time: 1724 passed, 1 failed; that one needs a quiet machine (another thread may wait 50 ms, it waited 53) and passes alone (6 of 6 runs).
 - System call trace of 28 test programs on XFS and ext4: 4,520 direct reads and writes, all with page-aligned address, length and offset.
 - S3 content compared byte for byte up to 70 MiB, also with `curl` as the other side, in both directions.
 - A process limited to 2 GiB by its control group drops its large buffers and can use the memory again.
