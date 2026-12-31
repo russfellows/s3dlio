@@ -446,10 +446,14 @@ async fn a_short_read_in_the_middle_of_a_file_is_an_error() {
     let len = 3 * MIB;
     std::fs::write(&path, pattern(len)).unwrap();
     let store = store();
-    let fault = || arm(&path, Op::Read, At::Any, Action::Cap(1000));
+    const SHORT: usize = 1000;
+    let fault = || arm(&path, Op::Read, At::Any, Action::Cap(SHORT));
+    // The object may be read in ranges at the same time, and any of them may be the first.
     let stopped = |err: anyhow::Error| {
         let text = format!("{err:#}");
-        assert!(text.contains("stopped at byte 1000"), "{text}");
+        let expected =
+            (0..len / MIB).map(|mib| format!("stopped at byte {} of", mib * MIB + SHORT));
+        assert!(expected.into_iter().any(|e| text.contains(&e)), "{text}");
     };
 
     {

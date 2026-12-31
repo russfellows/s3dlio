@@ -2202,11 +2202,10 @@ mod tests {
     // crate::test_env serializes tests that set AWS credential env vars.
 
     fn restore_env(key: &str, saved: Option<String>) {
-        match saved {
+        // One that was not set stays set: tests that set it without the lock could lose it.
+        if let Some(v) = saved {
             #[allow(deprecated)]
-            Some(v) => std::env::set_var(key, v),
-            // Stays set: tests that set it without the lock could lose it.
-            None => {}
+            std::env::set_var(key, v);
         }
     }
 
