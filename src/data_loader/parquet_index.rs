@@ -409,7 +409,7 @@ impl ParquetIndex {
         for rg_idx in 0..meta.num_row_groups() {
             let rg = meta.row_group(rg_idx);
             let (offset, length) = rg_byte_extent(rg, self.col_indices.as_deref())
-                .map_err(|e| anyhow::anyhow!("'{}' rg[{}]: {}", uri, rg_idx, e))?;
+                .map_err(|e| anyhow::anyhow!("'{}' rg[{}]: {:#}", uri, rg_idx, e))?;
             self.entries.insert(
                 (file_id, rg_idx as u32),
                 RgEntry {

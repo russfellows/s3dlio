@@ -88,12 +88,13 @@ SCRIPT = textwrap.dedent("""
                 break
 
     async def s3_loader_once():
-        # `s3dlio.PyS3AsyncDataLoader` is the deprecated shim (PyS3AsyncDataLoaderCompat): its __aiter__
-        # returns a PyBytesAsyncDataLoader, which is not itself an async iterator, so `async for` over the
-        # shim raises TypeError (pre-existing). Its real iterator is one __aiter__ further.
-        it = s3dlio.PyS3AsyncDataLoader(S3_PREFIX, {"batch_size": 2}).__aiter__().__aiter__()
-        for _ in range(2):
-            await it.__anext__()
+        # `s3dlio.PyS3AsyncDataLoader` is the deprecated shim (PyS3AsyncDataLoaderCompat); `async for` over it raised
+        # TypeError before #306.
+        n = 0
+        async for _ in s3dlio.PyS3AsyncDataLoader(S3_PREFIX, {"batch_size": 2}):
+            n += 1
+            if n >= 2:
+                break
 
     async def loader_once():
         n = 0

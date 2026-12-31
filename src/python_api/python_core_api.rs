@@ -3023,8 +3023,8 @@ pub fn get_many(
                         futs.push(tokio::spawn(async move {
                             let _permit = sem.acquire_owned().await.unwrap();
                             let path = uri.strip_prefix("file://").unwrap_or(&uri);
-                            let file_bytes = tokio::fs::read(path).await?;
-                            Ok::<_, std::io::Error>((uri, Bytes::from(file_bytes)))
+                            let file_bytes = crate::memory::read_file(path.into()).await?;
+                            Ok::<_, std::io::Error>((uri, file_bytes))
                         }));
                     }
 

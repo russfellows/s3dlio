@@ -11,6 +11,7 @@
 //! automatically (calling the Xoshiro256++ generator) only when the block is
 //! exhausted.  This keeps throughput in the 5-15 GB/s range.
 
+use crate::memory::PageVec;
 use anyhow::{Context, Result};
 use bytes::Bytes;
 use dgen_data::RollingPool;
@@ -66,7 +67,9 @@ pub fn generate_parquet_bytes(
     // Float32 = 4 bytes/value; add 1 MiB headroom for Parquet metadata/headers.
     let col_bytes = rows_per_rg * std::mem::size_of::<f32>();
     let estimated = col_bytes * num_cols * num_row_groups + 1024 * 1024;
-    let mut buf: Vec<u8> = Vec::with_capacity(estimated);
+    // One page-aligned buffer of the estimated size. (The encoder builds each column's pages
+    // in memory of its own and writes them out here: its transform, not a copy of ours.)
+    let mut buf = PageVec::with_capacity(estimated)?;
 
     let mut writer = ArrowWriter::try_new(&mut buf, Arc::clone(&schema), Some(props))
         .context("ArrowWriter init")?;
@@ -100,7 +103,7 @@ pub fn generate_parquet_bytes(
 
     writer.close().context("ArrowWriter::close")?;
 
-    Ok(Bytes::from(buf))
+    Ok(buf.into_bytes())
 }
 
 /// Generate a complete Parquet file entirely in Rust and write it to any
@@ -192,7 +195,9 @@ pub fn generate_parquet_bytes_schema(
     // ── Output buffer ─────────────────────────────────────────────────────────
     let total_floats_per_rg: usize = columns.iter().map(|(_, s)| s * rows_per_rg).sum();
     let estimated = total_floats_per_rg * std::mem::size_of::<f32>() * num_row_groups + 1024 * 1024;
-    let mut buf: Vec<u8> = Vec::with_capacity(estimated);
+    // One page-aligned buffer of the estimated size. (The encoder builds each column's pages
+    // in memory of its own and writes them out here: its transform, not a copy of ours.)
+    let mut buf = PageVec::with_capacity(estimated)?;
 
     let mut writer = ArrowWriter::try_new(&mut buf, Arc::clone(&schema), Some(props))
         .context("ArrowWriter init")?;
@@ -235,7 +240,7 @@ pub fn generate_parquet_bytes_schema(
     }
 
     writer.close().context("ArrowWriter::close")?;
-    Ok(Bytes::from(buf))
+    Ok(buf.into_bytes())
 }
 
 /// Generate a Parquet file with a named schema and write it to any URI.
@@ -261,27 +266,31 @@ pub async fn generate_and_write_parquet_schema(
 // Streaming producer/consumer generation: row groups pipelined into multipart
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// `Write` impl backed by a shared `Vec<u8>`.
+/// Page headers and column metadata of one row group, at most about this much.
+const ROW_GROUP_OVERHEAD_BYTES: usize = 64 * 1024;
+
+/// `Write` over a shared page-aligned buffer.
 ///
-/// The `ArrowWriter` holds this and calls `write()` for every serialised byte.
-/// After each `ArrowWriter::flush()` (= one completed row group), the caller
-/// takes the accumulated bytes via `std::mem::take` on the locked Vec and
-/// forwards them to the upload sink.  `flush()` is a no-op: data is already
-/// in the Vec as soon as `write()` returns.
+/// The `ArrowWriter` holds this and calls `write()` for every serialised byte. After each
+/// `ArrowWriter::flush()` (= one completed row group), the caller takes the buffer and forwards
+/// it to the upload sink without a copy.
 struct SharedBufWriter {
-    inner: Arc<Mutex<Vec<u8>>>,
+    inner: Arc<Mutex<PageVec>>,
+    /// Room to take for the next row group's buffer (its expected size), so it need not grow.
+    room: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl std::io::Write for SharedBufWriter {
     fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
-        self.inner
-            .lock()
-            .expect("SharedBufWriter: mutex poisoned")
-            .extend_from_slice(data);
-        Ok(data.len())
+        let mut buf = self.inner.lock().expect("SharedBufWriter: mutex poisoned");
+        if buf.capacity() == 0 {
+            let room = self.room.load(std::sync::atomic::Ordering::Relaxed);
+            *buf = PageVec::with_capacity_hint(room.max(data.len()));
+        }
+        buf.write(data)
     }
     fn flush(&mut self) -> std::io::Result<()> {
-        Ok(()) // data lands in the Vec on every write() call — nothing to do
+        Ok(()) // data lands in the buffer on every write() call
     }
 }
 
@@ -328,7 +337,7 @@ pub async fn generate_and_write_parquet_schema_streaming(
     use tokio::sync::mpsc;
 
     // Channel capacity 2: producer can be one row group ahead of consumer.
-    let (tx, mut rx) = mpsc::channel::<Vec<u8>>(2);
+    let (tx, mut rx) = mpsc::channel::<Bytes>(2);
 
     let columns_owned = columns;
 
@@ -361,9 +370,17 @@ pub async fn generate_and_write_parquet_schema_streaming(
             .build();
 
         // Shared buffer: ArrowWriter writes here; we drain it per row group.
-        let shared: Arc<Mutex<Vec<u8>>> = Arc::new(Mutex::new(Vec::new()));
+        let shared: Arc<Mutex<PageVec>> = Arc::new(Mutex::new(PageVec::new()));
+        // A row group is its column data plus a little page and column metadata.
+        let row_group_bytes: usize = columns_owned
+            .iter()
+            .map(|(_, col_size)| rows_per_rg * col_size * std::mem::size_of::<f32>())
+            .sum::<usize>()
+            + ROW_GROUP_OVERHEAD_BYTES;
+        let room = Arc::new(std::sync::atomic::AtomicUsize::new(row_group_bytes));
         let writer_buf = SharedBufWriter {
             inner: Arc::clone(&shared),
+            room: Arc::clone(&room),
         };
         let mut writer = ArrowWriter::try_new(writer_buf, Arc::clone(&schema), Some(props))
             .context("ArrowWriter init")?;
@@ -405,7 +422,7 @@ pub async fn generate_and_write_parquet_schema_streaming(
             // serialised bytes for this row group.
             writer.flush().context("ArrowWriter::flush")?;
 
-            let chunk = std::mem::take(&mut *shared.lock().unwrap());
+            let chunk = std::mem::take(&mut *shared.lock().unwrap()).into_bytes();
             if !chunk.is_empty() {
                 tx.blocking_send(chunk).map_err(|_| {
                     anyhow::anyhow!("upload consumer dropped before all row groups")
@@ -413,9 +430,10 @@ pub async fn generate_and_write_parquet_schema_streaming(
             }
         }
 
-        // close() writes the Parquet footer + file metadata.
+        // close() writes the Parquet footer + file metadata (small: no row group's room).
+        room.store(0, std::sync::atomic::Ordering::Relaxed);
         writer.close().context("ArrowWriter::close")?;
-        let footer = std::mem::take(&mut *shared.lock().unwrap());
+        let footer = std::mem::take(&mut *shared.lock().unwrap()).into_bytes();
         if !footer.is_empty() {
             tx.blocking_send(footer)
                 .map_err(|_| anyhow::anyhow!("upload consumer dropped before footer"))?;
@@ -434,8 +452,8 @@ pub async fn generate_and_write_parquet_schema_streaming(
 
     let uploaded: Result<()> = async {
         while let Some(chunk) = rx.recv().await {
-            // Vec<u8> → Bytes::from() is zero-copy inside write().
-            sink.write(chunk)
+            // Handed over as it is: no copy.
+            sink.write_bytes(chunk)
                 .await
                 .context("multipart write chunk failed")?;
         }

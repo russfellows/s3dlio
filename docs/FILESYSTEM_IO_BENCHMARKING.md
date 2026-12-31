@@ -199,7 +199,8 @@ grep "time:" results_*.txt | sort
 2. Buffer not aligned to 4096 bytes
 3. Transfer size not multiple of 4096 bytes
 
-**Solution**: Only use on local filesystems (ext4, xfs, btrfs).
+**Solution**: Only use on local filesystems (ext4, xfs, btrfs). `direct://` reports this error and does not fall back to
+buffered I/O (#318), so a result measured through `direct://` is always a direct one.
 
 ### Permission Errors
 

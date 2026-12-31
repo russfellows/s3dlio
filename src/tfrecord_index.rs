@@ -196,11 +196,7 @@ pub fn write_index_for_tfrecord_file<P: AsRef<Path>>(
     index_path: P,
 ) -> Result<usize, String> {
     // Read TFRecord file
-    let mut file = File::open(tfrecord_path.as_ref())
-        .map_err(|e| format!("Failed to open TFRecord file: {}", e))?;
-
-    let mut data = Vec::new();
-    file.read_to_end(&mut data)
+    let data = crate::memory::read_file_blocking(tfrecord_path.as_ref())
         .map_err(|e| format!("Failed to read TFRecord file: {}", e))?;
 
     // Generate index text

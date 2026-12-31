@@ -180,6 +180,7 @@ async fn test_directio_compression_varied_patterns() -> Result<()> {
         enable_range_engine: false,
         range_engine: Default::default(),
         buffer_pool: None,
+        ..Default::default()
     };
 
     for pattern in patterns {

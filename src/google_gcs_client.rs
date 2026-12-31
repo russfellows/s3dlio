@@ -764,7 +764,7 @@ impl GcsClient {
                         break;
                     }
 
-                    data.push(tail.as_slice());
+                    data.push(tail.as_slice())?;
                     chunk_count += tail_chunks;
                 }
             }
@@ -921,7 +921,7 @@ impl GcsClient {
         {
             chunk_count += 1;
             trace!("GCS GET (gRPC) chunk #{}: {} bytes", chunk_count, chunk.len());
-            data.push(&chunk);
+            data.push(&chunk)?;
         }
 
         Ok((size_hint, data, chunk_count))
@@ -976,7 +976,7 @@ impl GcsClient {
                 chunk_count,
                 chunk.len()
             );
-            data.push(&chunk);
+            data.push(&chunk)?;
         }
 
         debug!(

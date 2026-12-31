@@ -89,7 +89,7 @@ where
     S: Stream<Item = azure_core::Result<Bytes>> + Unpin,
 {
     while let Some(chunk) = body.next().await {
-        buffer.push(&chunk?);
+        buffer.push(&chunk?)?;
     }
     Ok(buffer)
 }
@@ -1421,7 +1421,7 @@ impl AzureBlob {
             .map_err(|_| az_other("the blob is larger than this platform's memory"))?;
         let head_len = usize::try_from(first_body_len)
             .map_err(|_| az_other("the first range does not fit in memory"))?;
-        let mut buffer = crate::read_buffer::try_zeroed_vec(total_usize).ok_or_else(|| {
+        let mut block = crate::memory::PageZeroed::new(total_usize).ok_or_else(|| {
             az_other(format!(
                 "cannot allocate {total} bytes for the blob the service reports"
             ))
@@ -1437,12 +1437,13 @@ impl AzureBlob {
                  {} bytes as one request",
                 key, total
             );
-            self.get_into(key, &mut buffer, &ReceiveProgress::new())
+            self.get_into(key, block.as_mut_slice(), &ReceiveProgress::new())
                 .await?;
-            return Ok(Bytes::from(buffer));
+            return Ok(block.into_bytes());
         };
 
-        let (head, tail) = buffer
+        let (head, tail) = block
+            .as_mut_slice()
             .split_at_mut_checked(head_len)
             .ok_or_else(|| az_other("the first range is longer than the blob"))?;
         let concurrency = concurrency.filter(|c| *c > 0).unwrap_or_else(|| {
@@ -1459,8 +1460,8 @@ impl AzureBlob {
         let rest =
             self.receive_tail_parts(blob, tail, first_body_len, partition, concurrency, &etag);
         futures::try_join!(first_part, rest)?;
-        // `Bytes::from(Vec)` takes the allocation over: no copy.
-        Ok(Bytes::from(buffer))
+        // The `Bytes` is over the block itself: no copy.
+        Ok(block.into_bytes())
     }
 
     /// Read `tail` (the blob's bytes from `tail_start` on) in ranged requests of `partition`

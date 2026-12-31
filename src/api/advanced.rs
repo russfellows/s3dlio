@@ -95,9 +95,5 @@ pub use crate::s3_utils::get_object_concurrent_range;
 pub use crate::profiling::*;
 
 // Data generation utilities
-// DEPRECATED FUNCTIONS REMOVED - Use fill_controlled_data or data_gen_alt instead
-// Old exports commented out to prevent accidental usage:
-// pub use crate::data_gen::generate_controlled_data;  // REMOVED
-// pub use crate::data_gen::generate_controlled_data_prand;  // REMOVED
 pub use crate::data_gen::fill_controlled_data;
 pub use crate::data_gen_alt::generate_controlled_data_alt;

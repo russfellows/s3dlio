@@ -4,6 +4,7 @@
 // SPDX-FileCopyrightText: 2025 Russ Fellows <russ.fellows@gmail.com>
 
 use crate::checksum::Crc32c;
+use crate::memory::PageVec;
 use anyhow::anyhow;
 use anyhow::{bail, Context, Result};
 use async_trait::async_trait;
@@ -403,6 +404,15 @@ fn empty_key_error(uri: &str, operation: &str) -> anyhow::Error {
     )
 }
 
+/// What a transfer says about itself afterwards. More may be added.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct TransferReport {
+    /// Whether s3dlio copied the data because the caller's memory did not start on a page (a
+    /// last partial block of aligned memory does not count). `None`: this store does not say.
+    pub copied_because_unaligned: Option<bool>,
+}
+
 #[async_trait]
 pub trait ObjectStore: Send + Sync {
     /// Get entire object into memory.
@@ -420,7 +430,19 @@ pub trait ObjectStore: Send + Sync {
     /// Put full object (single-shot).
     ///
     /// Accepts `Bytes` for zero-copy efficiency (no memcpy when converting to SDK types).
+    ///
+    /// `direct://` is zero copy when `data` starts on a page (see
+    /// [`is_page_aligned`](crate::memory::is_page_aligned); every `Bytes` s3dlio itself makes
+    /// does), apart from a last partial block; other memory is copied once through an aligned
+    /// bounce buffer.
     async fn put(&self, uri: &str, data: Bytes) -> Result<()>;
+
+    /// [`put`](Self::put), with a [`TransferReport`]. `direct://` fills it in; the default says
+    /// "unknown". A store that wraps another one passes this through.
+    async fn put_with_report(&self, uri: &str, data: Bytes) -> Result<TransferReport> {
+        self.put(uri, data).await?;
+        Ok(TransferReport::default())
+    }
 
     /// Put via multipart semantics (or an equivalent high-throughput path).
     ///
@@ -520,6 +542,10 @@ pub trait ObjectStore: Send + Sync {
     }
 
     /// Read the whole object into the caller's buffer.
+    ///
+    /// On `direct://` the read is zero copy when `dst` starts on a page and its length is a
+    /// whole number of device blocks; otherwise the unaligned part is read through an aligned
+    /// bounce buffer and copied once.
     ///
     /// `dst.len()` is the expected length. `Ok(())` means exactly `dst.len()` bytes were
     /// written and the whole-object size equals it; any other outcome is an error, with
@@ -1172,19 +1198,67 @@ pub trait ObjectWriter: Send + Sync {
     }
 }
 
-/// Add an owned chunk to a writer's accumulation buffer (see [`ObjectWriter::write_owned_bytes`]).
-///
-/// An empty buffer ADOPTS `data`: the allocation is moved, nothing is copied, and the writer's
-/// final `put` hands that same allocation to the store. A buffer that already holds data must
-/// append: the whole-object buffered writers keep ONE contiguous allocation, so the second and
-/// later chunks are copied into it. That accumulation copy is unavoidable without a rope-shaped
-/// buffer, a redesign the maintainer deferred; callers who want none pass the whole object in a
-/// single `write_owned_bytes`, or use `put` / the multipart writers.
-fn adopt_owned_chunk(buffer: &mut Vec<u8>, data: Vec<u8>) {
-    if buffer.is_empty() {
-        *buffer = data;
-    } else {
-        buffer.extend_from_slice(&data);
+/// The one buffer of a whole-object writer: its own, starting on a page, or the `Vec` that a
+/// caller handed over (the caller's memory, taken without a copy).
+#[derive(Debug)]
+pub(crate) enum WriteBuffer {
+    Own(PageVec),
+    Adopted(Vec<u8>),
+}
+
+impl Default for WriteBuffer {
+    fn default() -> Self {
+        Self::Own(PageVec::new())
+    }
+}
+
+impl std::ops::Deref for WriteBuffer {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        match self {
+            Self::Own(v) => v,
+            Self::Adopted(v) => v,
+        }
+    }
+}
+
+impl WriteBuffer {
+    /// Append a copy of `data`: the accumulation copy of a whole-object writer.
+    pub(crate) fn append(&mut self, data: &[u8]) -> Result<()> {
+        if let Self::Adopted(first) = self {
+            // More data after an adopted chunk: from here on the buffer is the writer's own.
+            let mut own = PageVec::with_capacity(first.len().saturating_add(data.len()))?;
+            own.try_extend_from_slice(first)?;
+            *self = Self::Own(own);
+        }
+        if let Self::Own(own) = self {
+            own.try_extend_from_slice(data)?;
+        }
+        Ok(())
+    }
+
+    /// Add an owned chunk (see [`ObjectWriter::write_owned_bytes`]).
+    ///
+    /// An empty buffer ADOPTS `data`: the allocation is moved, nothing is copied, and the
+    /// writer's final `put` hands that same allocation to the store. A buffer that already holds
+    /// data must append: the whole-object writers keep ONE contiguous allocation, a design the
+    /// maintainer has not asked to change; callers who want no copy pass the whole object in a
+    /// single `write_owned_bytes`, or use `put` / the multipart writers.
+    pub(crate) fn adopt(&mut self, data: Vec<u8>) -> Result<()> {
+        if self.is_empty() {
+            *self = Self::Adopted(data);
+            Ok(())
+        } else {
+            self.append(&data)
+        }
+    }
+
+    /// The bytes held, as `Bytes` over the same memory; the buffer is left empty.
+    pub(crate) fn take_bytes(&mut self) -> Bytes {
+        match std::mem::take(self) {
+            Self::Own(v) => v.into_bytes(),
+            Self::Adopted(v) => Bytes::from(v),
+        }
     }
 }
 
@@ -1192,7 +1266,7 @@ fn adopt_owned_chunk(buffer: &mut Vec<u8>, data: Vec<u8>) {
 pub struct BufferedObjectWriter<'a> {
     uri: String,
     store: &'a dyn ObjectStore,
-    buffer: Vec<u8>,
+    buffer: WriteBuffer,
     bytes_written: u64,
     finalized: bool,
     hasher: Crc32c,
@@ -1203,7 +1277,7 @@ impl<'a> BufferedObjectWriter<'a> {
         Self {
             uri,
             store,
-            buffer: Vec::new(),
+            buffer: WriteBuffer::default(),
             bytes_written: 0,
             finalized: false,
             hasher: Crc32c::new(),
@@ -1219,7 +1293,7 @@ impl<'a> ObjectWriter for BufferedObjectWriter<'a> {
         }
         // Accumulation copy of a BORROWED chunk into the writer's single buffer: unavoidable
         // (the caller keeps its slice); `write_owned_bytes` moves an owned Vec in instead.
-        self.buffer.extend_from_slice(chunk);
+        self.buffer.append(chunk)?;
         self.hasher.update(chunk);
         self.bytes_written += chunk.len() as u64;
         Ok(())
@@ -1231,7 +1305,7 @@ impl<'a> ObjectWriter for BufferedObjectWriter<'a> {
         }
         self.hasher.update(&data);
         self.bytes_written += data.len() as u64;
-        adopt_owned_chunk(&mut self.buffer, data);
+        self.buffer.adopt(data)?;
         Ok(())
     }
 
@@ -1241,9 +1315,7 @@ impl<'a> ObjectWriter for BufferedObjectWriter<'a> {
         }
         self.finalized = true;
         // `Bytes::from(Vec)` moves the allocation: the store receives the writer's buffer.
-        self.store
-            .put(&self.uri, Bytes::from(std::mem::take(&mut self.buffer)))
-            .await
+        self.store.put(&self.uri, self.buffer.take_bytes()).await
     }
 
     fn bytes_written(&self) -> u64 {
@@ -1256,7 +1328,7 @@ impl<'a> ObjectWriter for BufferedObjectWriter<'a> {
 
     async fn cancel(mut self: Box<Self>) -> Result<()> {
         self.finalized = true;
-        self.buffer.clear();
+        self.buffer = WriteBuffer::default();
         Ok(())
     }
 }
@@ -2365,12 +2437,12 @@ pub struct S3BufferedWriter {
     /// `Some` for a writer made by a per-endpoint store: the final upload goes to
     /// that store's server.  `None`: the process-wide client, as `uri` names it.
     target: Option<S3WriterTarget>,
-    buffer: Vec<u8>,
+    buffer: WriteBuffer,
     bytes_written: u64,
     finalized: bool,
     hasher: Crc32c,
     compression: CompressionConfig,
-    compressor: Option<zstd::Encoder<'static, Vec<u8>>>,
+    compressor: Option<zstd::Encoder<'static, PageVec>>,
     compressed_bytes: u64,
 }
 
@@ -2382,13 +2454,13 @@ impl S3BufferedWriter {
     pub fn new_with_compression(uri: String, compression: CompressionConfig) -> Self {
         let compressor = match &compression {
             CompressionConfig::None => None,
-            CompressionConfig::Zstd { level } => zstd::Encoder::new(Vec::new(), *level).ok(),
+            CompressionConfig::Zstd { level } => zstd::Encoder::new(PageVec::new(), *level).ok(),
         };
 
         Self {
             uri,
             target: None,
-            buffer: Vec::new(),
+            buffer: WriteBuffer::default(),
             bytes_written: 0,
             finalized: false,
             hasher: Crc32c::new(),
@@ -2420,8 +2492,8 @@ impl S3BufferedWriter {
     /// (issue #218).
     fn seal_compression(&mut self) -> Result<()> {
         if let Some(compressor) = self.compressor.take() {
-            let tail = compressor.finish()?;
-            self.buffer.extend_from_slice(&tail);
+            // The encoder wrote into its sink all along: that is the buffer, with no copy.
+            self.buffer = WriteBuffer::Own(compressor.finish()?);
         }
         self.compressed_bytes = self.buffer.len() as u64;
         Ok(())
@@ -2432,7 +2504,7 @@ impl S3BufferedWriter {
     /// buffer the writer accumulated.
     fn take_payload(&mut self) -> Result<Bytes> {
         self.seal_compression()?;
-        Ok(Bytes::from(std::mem::take(&mut self.buffer)))
+        Ok(self.buffer.take_bytes())
     }
 }
 
@@ -2451,16 +2523,14 @@ impl ObjectWriter for S3BufferedWriter {
 
         // Handle compression
         if let Some(ref mut compressor) = self.compressor {
-            // Compress the chunk and add to buffer
+            // A transform: the encoder reads the chunk and appends to the writer's buffer.
             compressor.write_all(chunk)?;
-            let compressed = compressor.get_mut();
-            self.buffer.append(compressed);
         } else {
             // No compression - direct to buffer. Accumulation copy of a BORROWED chunk into
             // the writer's single buffer: unavoidable (the caller keeps its slice). Whole-
             // object buffering is not redesigned in this release; `write_owned_bytes` moves an
             // owned Vec in without a copy while the buffer is empty.
-            self.buffer.extend_from_slice(chunk);
+            self.buffer.append(chunk)?;
         }
 
         Ok(())
@@ -2479,7 +2549,7 @@ impl ObjectWriter for S3BufferedWriter {
         }
         self.hasher.update(&data);
         self.bytes_written += data.len() as u64;
-        adopt_owned_chunk(&mut self.buffer, data);
+        self.buffer.adopt(data)?;
         Ok(())
     }
 
@@ -2515,7 +2585,9 @@ impl ObjectWriter for S3BufferedWriter {
     fn compressed_bytes(&self) -> u64 {
         // Everything stored: the compressed bytes produced so far (all of them after
         // `finish_compression`), or the plain bytes when compression is off (issue #225).
-        self.buffer.len() as u64
+        self.compressor
+            .as_ref()
+            .map_or(self.buffer.len(), |c| c.get_ref().len()) as u64
     }
 
     fn finish_compression(&mut self) -> Result<()> {
@@ -2542,7 +2614,7 @@ impl ObjectWriter for S3BufferedWriter {
             let current_compressed_size = if self.finalized {
                 self.compressed_bytes
             } else {
-                self.buffer.len() as u64
+                ObjectWriter::compressed_bytes(self)
             };
             current_compressed_size as f64 / self.bytes_written as f64
         }
@@ -2550,7 +2622,7 @@ impl ObjectWriter for S3BufferedWriter {
 
     async fn cancel(mut self: Box<Self>) -> Result<()> {
         self.finalized = true;
-        self.buffer.clear();
+        self.buffer = WriteBuffer::default();
         if let Some(compressor) = self.compressor {
             drop(compressor); // Clean up compressor
         }
@@ -3616,12 +3688,12 @@ impl ObjectStore for AzureObjectStore {
 #[cfg(feature = "backend-azure")]
 pub struct AzureBufferedWriter {
     uri: String,
-    buffer: Vec<u8>,
+    buffer: WriteBuffer,
     bytes_written: u64,
     finalized: bool,
     hasher: Crc32c,
     compression: CompressionConfig,
-    compressor: Option<zstd::Encoder<'static, Vec<u8>>>,
+    compressor: Option<zstd::Encoder<'static, PageVec>>,
     compressed_bytes: u64,
 }
 
@@ -3634,12 +3706,12 @@ impl AzureBufferedWriter {
     pub fn new_with_compression(uri: String, compression: CompressionConfig) -> Self {
         let compressor = match &compression {
             CompressionConfig::None => None,
-            CompressionConfig::Zstd { level } => zstd::Encoder::new(Vec::new(), *level).ok(),
+            CompressionConfig::Zstd { level } => zstd::Encoder::new(PageVec::new(), *level).ok(),
         };
 
         Self {
             uri,
-            buffer: Vec::new(),
+            buffer: WriteBuffer::default(),
             bytes_written: 0,
             finalized: false,
             hasher: Crc32c::new(),
@@ -3655,8 +3727,8 @@ impl AzureBufferedWriter {
     /// (issue #218).
     fn seal_compression(&mut self) -> Result<()> {
         if let Some(compressor) = self.compressor.take() {
-            let tail = compressor.finish()?;
-            self.buffer.extend_from_slice(&tail);
+            // The encoder wrote into its sink all along: that is the buffer, with no copy.
+            self.buffer = WriteBuffer::Own(compressor.finish()?);
         }
         self.compressed_bytes = self.buffer.len() as u64;
         Ok(())
@@ -3667,7 +3739,7 @@ impl AzureBufferedWriter {
     /// buffer the writer accumulated.
     fn take_payload(&mut self) -> Result<Bytes> {
         self.seal_compression()?;
-        Ok(Bytes::from(std::mem::take(&mut self.buffer)))
+        Ok(self.buffer.take_bytes())
     }
 }
 
@@ -3687,16 +3759,14 @@ impl ObjectWriter for AzureBufferedWriter {
 
         // Handle compression
         if let Some(ref mut compressor) = self.compressor {
-            // Compress the chunk and add to buffer
+            // A transform: the encoder reads the chunk and appends to the writer's buffer.
             compressor.write_all(chunk)?;
-            let compressed = compressor.get_mut();
-            self.buffer.append(compressed);
         } else {
             // No compression - direct to buffer. Accumulation copy of a BORROWED chunk into
             // the writer's single buffer: unavoidable (the caller keeps its slice). Whole-
             // object buffering is not redesigned in this release; `write_owned_bytes` moves an
             // owned Vec in without a copy while the buffer is empty.
-            self.buffer.extend_from_slice(chunk);
+            self.buffer.append(chunk)?;
         }
 
         Ok(())
@@ -3715,7 +3785,7 @@ impl ObjectWriter for AzureBufferedWriter {
         }
         self.hasher.update(&data);
         self.bytes_written += data.len() as u64;
-        adopt_owned_chunk(&mut self.buffer, data);
+        self.buffer.adopt(data)?;
         Ok(())
     }
 
@@ -3740,7 +3810,9 @@ impl ObjectWriter for AzureBufferedWriter {
     fn compressed_bytes(&self) -> u64 {
         // Everything stored: the compressed bytes produced so far (all of them after
         // `finish_compression`), or the plain bytes when compression is off (issue #225).
-        self.buffer.len() as u64
+        self.compressor
+            .as_ref()
+            .map_or(self.buffer.len(), |c| c.get_ref().len()) as u64
     }
 
     fn finish_compression(&mut self) -> Result<()> {
@@ -3767,7 +3839,7 @@ impl ObjectWriter for AzureBufferedWriter {
             let current_compressed_size = if self.finalized {
                 self.compressed_bytes
             } else {
-                self.buffer.len() as u64
+                ObjectWriter::compressed_bytes(self)
             };
             current_compressed_size as f64 / self.bytes_written as f64
         }
@@ -3775,7 +3847,7 @@ impl ObjectWriter for AzureBufferedWriter {
 
     async fn cancel(mut self: Box<Self>) -> Result<()> {
         self.finalized = true;
-        self.buffer.clear();
+        self.buffer = WriteBuffer::default();
         if let Some(compressor) = self.compressor {
             drop(compressor); // Clean up compressor
         }
@@ -4464,12 +4536,12 @@ impl ObjectStore for GcsObjectStore {
 #[cfg(feature = "backend-gcs")]
 pub struct GcsBufferedWriter {
     uri: String,
-    buffer: Vec<u8>,
+    buffer: WriteBuffer,
     bytes_written: u64,
     finalized: bool,
     hasher: Crc32c,
     compression: CompressionConfig,
-    compressor: Option<zstd::Encoder<'static, Vec<u8>>>,
+    compressor: Option<zstd::Encoder<'static, PageVec>>,
     compressed_bytes: u64,
 }
 
@@ -4482,12 +4554,12 @@ impl GcsBufferedWriter {
     pub fn new_with_compression(uri: String, compression: CompressionConfig) -> Self {
         let compressor = match &compression {
             CompressionConfig::None => None,
-            CompressionConfig::Zstd { level } => zstd::Encoder::new(Vec::new(), *level).ok(),
+            CompressionConfig::Zstd { level } => zstd::Encoder::new(PageVec::new(), *level).ok(),
         };
 
         Self {
             uri,
-            buffer: Vec::new(),
+            buffer: WriteBuffer::default(),
             bytes_written: 0,
             finalized: false,
             hasher: Crc32c::new(),
@@ -4503,8 +4575,8 @@ impl GcsBufferedWriter {
     /// (issue #218).
     fn seal_compression(&mut self) -> Result<()> {
         if let Some(compressor) = self.compressor.take() {
-            let tail = compressor.finish()?;
-            self.buffer.extend_from_slice(&tail);
+            // The encoder wrote into its sink all along: that is the buffer, with no copy.
+            self.buffer = WriteBuffer::Own(compressor.finish()?);
         }
         self.compressed_bytes = self.buffer.len() as u64;
         Ok(())
@@ -4515,7 +4587,7 @@ impl GcsBufferedWriter {
     /// buffer the writer accumulated.
     fn take_payload(&mut self) -> Result<Bytes> {
         self.seal_compression()?;
-        Ok(Bytes::from(std::mem::take(&mut self.buffer)))
+        Ok(self.buffer.take_bytes())
     }
 }
 
@@ -4535,16 +4607,14 @@ impl ObjectWriter for GcsBufferedWriter {
 
         // Handle compression
         if let Some(ref mut compressor) = self.compressor {
-            // Compress the chunk and add to buffer
+            // A transform: the encoder reads the chunk and appends to the writer's buffer.
             compressor.write_all(chunk)?;
-            let compressed = compressor.get_mut();
-            self.buffer.append(compressed);
         } else {
             // No compression - direct to buffer. Accumulation copy of a BORROWED chunk into
             // the writer's single buffer: unavoidable (the caller keeps its slice). Whole-
             // object buffering is not redesigned in this release; `write_owned_bytes` moves an
             // owned Vec in without a copy while the buffer is empty.
-            self.buffer.extend_from_slice(chunk);
+            self.buffer.append(chunk)?;
         }
 
         Ok(())
@@ -4563,7 +4633,7 @@ impl ObjectWriter for GcsBufferedWriter {
         }
         self.hasher.update(&data);
         self.bytes_written += data.len() as u64;
-        adopt_owned_chunk(&mut self.buffer, data);
+        self.buffer.adopt(data)?;
         Ok(())
     }
 
@@ -4593,7 +4663,9 @@ impl ObjectWriter for GcsBufferedWriter {
     fn compressed_bytes(&self) -> u64 {
         // Everything stored: the compressed bytes produced so far (all of them after
         // `finish_compression`), or the plain bytes when compression is off (issue #225).
-        self.buffer.len() as u64
+        self.compressor
+            .as_ref()
+            .map_or(self.buffer.len(), |c| c.get_ref().len()) as u64
     }
 
     fn finish_compression(&mut self) -> Result<()> {
@@ -4620,7 +4692,7 @@ impl ObjectWriter for GcsBufferedWriter {
             let current_compressed_size = if self.finalized {
                 self.compressed_bytes
             } else {
-                self.buffer.len() as u64
+                ObjectWriter::compressed_bytes(self)
             };
             current_compressed_size as f64 / self.bytes_written as f64
         }
@@ -4628,7 +4700,7 @@ impl ObjectWriter for GcsBufferedWriter {
 
     async fn cancel(mut self: Box<Self>) -> Result<()> {
         self.finalized = true;
-        self.buffer.clear();
+        self.buffer = WriteBuffer::default();
         if let Some(compressor) = self.compressor {
             drop(compressor); // Clean up compressor
         }
@@ -5582,10 +5654,10 @@ pub async fn generic_upload_files_with_summary<P: AsRef<Path>>(
             let _permit = sem.acquire_owned().await.unwrap();
 
             // Read file data
-            let data = tokio::fs::read(&path).await?;
+            let data = crate::memory::read_file(path.clone()).await?;
 
             // Upload via ObjectStore trait
-            store.put(&dest_uri, Bytes::from(data)).await?;
+            store.put(&dest_uri, data).await?;
 
             debug!("finished upload of {:?} → {}", path, dest_uri);
 
@@ -6680,6 +6752,32 @@ mod compressed_writer_seal_tests_218 {
         };
     }
 
+    macro_rules! no_copy_test {
+        ($name:ident, $writer:ty, $($cfg:meta),*) => {
+            $(#[$cfg])*
+            #[tokio::test]
+            async fn $name() {
+                let data = mixed_payload(6 * 1024 * 1024 + 123);
+                let mut w = <$writer>::new_with_compression(
+                    "unused://bucket/key".to_string(),
+                    CompressionConfig::zstd_default(),
+                );
+                for chunk in data.chunks(64 * 1024) {
+                    w.write_chunk(chunk).await.expect("write_chunk");
+                }
+                // RULE #1: what the encoder emitted stays where it wrote it (it used to be
+                // moved, by copy, into a second buffer after every chunk) ...
+                let emitted = w.compressor.as_ref().expect("open").get_ref().len();
+                assert!(emitted > 2 * 1024 * 1024, "the encoder's output was moved away");
+                // ... and that buffer, on a page, is what gets uploaded.
+                let payload = w.take_payload().expect("payload");
+                assert!(payload.len() >= emitted);
+                assert!(crate::memory::is_page_aligned(&payload));
+                assert_complete_frame_of(&payload, &data);
+            }
+        };
+    }
+
     macro_rules! plain_size_test {
         ($name:ident, $writer:ty, $($cfg:meta),*) => {
             $(#[$cfg])*
@@ -6712,6 +6810,16 @@ mod compressed_writer_seal_tests_218 {
         cfg(feature = "backend-gcs")
     );
 
+    no_copy_test!(
+        s3_writer_keeps_the_encoder_output,
+        S3BufferedWriter,
+        cfg(all())
+    );
+    no_copy_test!(
+        azure_writer_keeps_the_encoder_output,
+        AzureBufferedWriter,
+        cfg(feature = "backend-azure")
+    );
     seal_test!(
         s3_writer_seal_keeps_the_early_blocks,
         S3BufferedWriter,

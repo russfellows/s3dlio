@@ -3,12 +3,38 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 // SPDX-FileCopyrightText: 2025 Russ Fellows <russ.fellows@gmail.com>
 
-use once_cell::sync::Lazy;
-use rand::RngCore;
-use std::sync::Arc;
-
 /// Default page size fallback when system detection fails (4096 bytes)
 pub const DEFAULT_PAGE_SIZE: usize = 4096;
+
+/// Generated objects of at least this size ask for huge pages (as dgen-data does for its own).
+pub const HUGE_PAGE_MIN_BYTES: usize = 32 * 1024 * 1024;
+/// Size of a huge page.
+pub const HUGE_PAGE_BYTES: usize = 2 * 1024 * 1024;
+
+/// The buffer reserve (`buffer_reserve.rs`) recycles only what the system allocator does not.
+/// glibc keeps and reuses a freed block only up to its largest dynamic `mmap` threshold, this
+/// (on 64-bit); a larger one is mapped and faulted in anew every time.
+pub const ALLOCATOR_REUSE_MAX_BYTES: usize = 32 * 1024 * 1024;
+/// So that no size falls between the two: a request is a page larger than the buffer, plus the
+/// allocator's header, rounded to pages. Measured (glibc 2.39): 3 pages below the threshold
+/// is still reused, 2 pages below is not.
+pub const RESERVE_BORDER_PAGES: usize = 3;
+/// Its size classes: the smallest, the step between them (at most a quarter of waste), the
+/// largest. A larger buffer is too much to keep, and is mapped anew as a `Vec` of its size is.
+pub const RESERVE_FIRST_CLASS_BYTES: usize = ALLOCATOR_REUSE_MAX_BYTES;
+pub const RESERVE_CLASS_STEP_BYTES: usize = 8 * 1024 * 1024;
+pub const RESERVE_MAX_BYTES: usize = 64 * 1024 * 1024;
+/// The most it keeps idle: this many bytes, or one part in `RESERVE_MEMORY_SHARE` of the memory,
+/// whichever is less.
+pub const RESERVE_LIMIT_BYTES: usize = 1024 * 1024 * 1024;
+pub const RESERVE_MEMORY_SHARE: usize = 32;
+/// Idle this long, memory is given back to the system; looked for this often.
+pub const RESERVE_IDLE_SECS: u64 = 5;
+pub const RESERVE_SWEEP_SECS: u64 = 1;
+/// Independent parts, so that threads seldom meet.
+pub const RESERVE_SHARDS: usize = 16;
+/// Environment variable: MiB the reserve may keep idle; 0 turns it off.
+pub const ENV_BUFFER_RESERVE_MB: &str = "S3DLIO_BUFFER_RESERVE_MB";
 
 /// Default buffer alignment for I/O operations (same as page size)
 pub const DEFAULT_BUFFER_ALIGNMENT: usize = DEFAULT_PAGE_SIZE;
@@ -68,6 +94,10 @@ pub const ENV_DIRECT_IO_BOUNCE_PAIRS: &str = "S3DLIO_DIRECT_IO_BOUNCE_PAIRS_PER_
 /// or `fallback` (use a private buffer of one bounce size for this request: no pipelining, extra
 /// memory of one buffer per concurrent request beyond the pool, counted in `bounce_stats()`).
 pub const ENV_DIRECT_IO_BOUNCE_WHEN_BUSY: &str = "S3DLIO_DIRECT_IO_BOUNCE_WHEN_BUSY";
+
+/// Environment variable choosing what `direct://` does with memory of the caller's that does not
+/// start on a page: `warn` (default), `allow` or `error`. See `memory::UnalignedPolicy`.
+pub const ENV_DIRECT_IO_UNALIGNED: &str = "S3DLIO_DIRECT_IO_UNALIGNED";
 
 /// Environment variable choosing how a `direct://` GET reads: `direct` (default for now) reads
 /// straight into one fresh page-aligned buffer of the object's size, zero copies but fresh page
@@ -638,39 +668,11 @@ impl IoMode {
 // Data Generation Constants
 // =============================================================================
 
-/// Block size for LEGACY data_gen.rs algorithm (4096 bytes = 4 KiB)
-/// This is the fundamental unit for the old BASE_BLOCK-based algorithm.
-/// Changed to 4096 (standard page size) for:
-/// - Memory page alignment (optimal for direct I/O)
-/// - Better compatibility with O_DIRECT operations
-/// - Standard filesystem block size
+/// 4 KiB, a convenient unit for the sizes of test objects. Data generation does not use it.
 pub const BLK_SIZE: usize = 4096;
 
-/// Half block size for LEGACY data_gen.rs internal calculations
-pub const HALF_BLK: usize = BLK_SIZE / 2;
-
-/// Data generation block size for OPTIMIZED data_gen_alt.rs algorithm (1 MiB)
-///
-/// **PERFORMANCE OPTIMIZATION (backported from dgen-rs v0.1.5)**:
-/// Optimal L3 cache utilization provides ~3x performance improvement:
-/// - Better parallelization across cores  
-/// - Reduced thread pool overhead
-/// - Optimal for modern CPUs (Emerald Rapid, Sapphire Rapids)
-/// - 34% performance boost vs 64 KB blocks
-///
-/// **Benchmarks (dgen-rs v0.1.5)**:
-/// - UMA systems: 10.80 GB/s per core (C4-16, 8 cores)
-/// - Aggregate: 86-163 GB/s on single-socket systems
-/// - Compression ratio 2.0: 1.3-1.5x additional speedup
-///
-/// Data generation block size (1 MiB) - used by data_gen_alt for controlled
-/// deduplication and compression patterns. Named specifically to avoid
-/// confusion with other block size concepts (filesystem, storage, etc.).
-pub const DGEN_BLOCK_SIZE: usize = 1024 * 1024; // 1 MiB
-
-/// Modification region size for randomization (32 bytes)
-/// This determines the size of regions that get randomized within blocks
-pub const MOD_SIZE: usize = 32;
+/// The blocks in which generated data repeats when deduplication is asked for (1 MiB)
+pub use dgen_data::constants::BLOCK_SIZE as DGEN_BLOCK_SIZE;
 
 // =============================================================================
 // Op-Log Streaming Constants
@@ -1102,24 +1104,6 @@ pub const ENV_GCS_ENDPOINT_URL: &str = "GCS_ENDPOINT_URL";
 /// rules apply as for [`ENV_GCS_ENDPOINT_URL`]: anonymous credentials.
 /// Example: STORAGE_EMULATOR_HOST=localhost:4443
 pub const ENV_STORAGE_EMULATOR_HOST: &str = "STORAGE_EMULATOR_HOST";
-
-/// A base random block of BLK_SIZE bytes, generated once and shared.
-/// Used by the single-pass data generation algorithm.
-pub static A_BASE_BLOCK: Lazy<Arc<Vec<u8>>> = Lazy::new(|| {
-    let mut rng = rand::rngs::ThreadRng::default();
-    let mut block = vec![0u8; BLK_SIZE];
-    rng.fill_bytes(&mut block[..]);
-    Arc::new(block)
-});
-
-/// Original base random block of BLK_SIZE bytes, generated once.
-/// Used by the two-pass reference implementation for comparison.
-pub static BASE_BLOCK: Lazy<Vec<u8>> = Lazy::new(|| {
-    let mut rng = rand::rngs::ThreadRng::default();
-    let mut block = vec![0u8; BLK_SIZE];
-    rng.fill_bytes(&mut block[..]);
-    block
-});
 
 /// Upper bound on how long the Python `atexit` hook waits, with the GIL
 /// released, for in-flight async result deliveries to finish before the

@@ -21,6 +21,15 @@ import numpy as np
 from . import _pymod as _core
 
 
+def _aligned_copy(data):
+    """A writable, page-aligned copy of a read-only buffer (the one copy of ``writable=True``)."""
+    src = memoryview(data)
+    buf = _core.aligned_buffer(src.nbytes)
+    memoryview(buf)[:] = src
+    return buf
+
+
+
 def _normalize_opts(**kwargs) -> Dict[str, Any]:
     return {
         "batch_size": kwargs.get("batch_size", 1),
@@ -170,7 +179,7 @@ class JaxIterable:
             for b in src:
                 if self._writable:
                     # one copy → writable backing store
-                    arr = np.frombuffer(memoryview(bytearray(b)), dtype=np.uint8)
+                    arr = np.frombuffer(_aligned_copy(b), dtype=np.uint8)
                 else:
                     # zero-copy readonly view
                     arr = np.frombuffer(memoryview(b), dtype=np.uint8)
@@ -222,7 +231,7 @@ def make_tf_dataset(
             for b in src:
                 if writable:
                     # one copy → writable buffer
-                    yield np.frombuffer(memoryview(bytearray(b)), dtype=np.uint8)
+                    yield np.frombuffer(_aligned_copy(b), dtype=np.uint8)
                 else:
                     # zero-copy readonly view
                     yield np.frombuffer(memoryview(b), dtype=np.uint8)

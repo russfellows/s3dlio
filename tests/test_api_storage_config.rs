@@ -110,6 +110,7 @@ async fn test_direct_config_not_for_file_uri() -> Result<()> {
         enable_range_engine: false,
         range_engine: Default::default(),
         buffer_pool: None,
+        ..Default::default()
     };
 
     let uri = format!("file://{}", test_file.display());

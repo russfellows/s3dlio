@@ -959,67 +959,6 @@ impl PyBytesAsyncDataLoaderIter {
     }
 }
 
-// async loader over S3BytesDataset
-#[pyclass]
-#[allow(clippy::type_complexity)]
-pub struct PyS3AsyncDataLoader {
-    rx: Arc<Mutex<mpsc::Receiver<Result<Vec<Bytes>, DatasetError>>>>,
-    stamp: crate::fork_guard::ForkStamp,
-}
-
-// AsyncDataLoader function
-#[pymethods]
-impl PyS3AsyncDataLoader {
-    #[new]
-    #[pyo3(signature = (uri, opts=None))]
-    fn new(uri: &str, opts: Option<Bound<'_, PyDict>>) -> PyResult<Self> {
-        // Parse options once, and apply safe defaults for range mode tuning.
-        let o = opts_from_dict(opts)
-            .part_size(8 * 1024 * 1024)
-            .max_inflight_parts(4);
-
-        // Build the dataset with the SAME options (reader_mode, part_size, etc.)
-        let ds = S3BytesDataset::from_prefix_with_opts(uri, &o).map_err(py_err)?;
-
-        // Use the SAME options for DataLoader and for channel capacity.
-        let (tx, rx) = mpsc::channel::<Result<Vec<Bytes>, DatasetError>>(o.prefetch.max(1));
-
-        crate::s3_client::pyo3_runtime().spawn(async move {
-            let loader = DataLoader::new(ds, o);
-            let mut stream = loader.stream();
-            while let Some(batch) = stream.next().await {
-                if tx.send(batch).await.is_err() {
-                    break;
-                }
-            }
-        });
-
-        Ok(Self {
-            rx: Arc::new(Mutex::new(rx)),
-            stamp: crate::fork_guard::ForkStamp::new(),
-        })
-    }
-
-    fn __aiter__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
-        slf
-    }
-
-    fn __anext__<'py>(&self, py: Python<'py>) -> PyResult<Py<PyAny>> {
-        self.stamp.check()?;
-        let rx = self.rx.clone();
-        let bound_result = future_into_py(py, async move {
-            let mut guard = rx.lock().await;
-            match guard.recv().await {
-                // A list of PyBytesView (zero-copy), built inside the exit-safe delivery (issue #302).
-                Some(Ok(batch)) => Ok(batch.into_iter().map(PyBytesView::new).collect::<Vec<_>>()),
-                Some(Err(e)) => Err(py_err(e)),
-                None => Err(PyStopAsyncIteration::new_err("end of stream")),
-            }
-        })?;
-        Ok(bound_result.unbind())
-    }
-}
-
 // ---------------------------------------------------------------------------
 // NPZ reader
 // ---------------------------------------------------------------------------
@@ -1027,7 +966,7 @@ impl PyS3AsyncDataLoader {
 #[pyfunction]
 #[pyo3(signature = (uri, array_name = None))]
 pub fn read_npz(py: Python<'_>, uri: &str, array_name: Option<&str>) -> PyResult<Py<PyAny>> {
-    use crate::data_formats::npz::{list_npz_arrays, read_npz_array};
+    use crate::data_formats::npz::{list_npz_arrays, npz_entry, parse_npy_f32};
 
     let bytes = get_object_uri(uri).map_err(py_err)?;
 
@@ -1043,19 +982,32 @@ pub fn read_npz(py: Python<'_>, uri: &str, array_name: Option<&str>) -> PyResult
             .ok_or_else(|| PyRuntimeError::new_err("NPZ file is empty"))?
     };
 
-    // Read array using our custom implementation. RULE #1: a STORED (uncompressed) entry is
-    // sliced out of the fetched object in place (`npz_entry`), never copied. The ONE copy is the
-    // format decode: the little-endian f32 payload is decoded into the owned, aligned `Vec<f32>`
-    // below, which the numpy array then takes over without another copy (the entry's bytes are
-    // only 1-byte aligned inside the archive, so numpy cannot view them in place).
-    let arr: ndarray::ArrayD<f32> = read_npz_array(&bytes, &name).map_err(py_err)?;
-
-    let shape = arr.shape().to_vec();
-    // Moves the `Vec<f32>` out of the ndarray (no copy) and into the numpy array.
-    let (data, _offset) = arr.into_raw_vec_and_offset();
-    let arr_np = nd_np::ArrayD::from_shape_vec(nd_np::IxDyn(&shape), data).map_err(py_err)?;
-    let py_arr = PyArrayDyn::<f32>::from_owned_array(py, arr_np);
-    py_arr.into_py_any(py)
+    // RULE #1: a STORED (uncompressed) entry is sliced out of the fetched object in place
+    // (`npz_entry`), never copied. The ONE copy is the format decode: the little-endian f32
+    // payload is decoded into a page-aligned buffer, which the numpy array is then a view of
+    // (the entry's bytes are only 1-byte aligned inside the archive, so numpy cannot view them
+    // in place).
+    let npy = npz_entry(&bytes, &name).map_err(py_err)?;
+    let (shape, payload) = parse_npy_f32(&npy).map_err(py_err)?;
+    let buffer = crate::python_api::python_advanced_api::aligned_buffer(py, payload.len())?;
+    // SAFETY: the new buffer is page-aligned (so aligned for f32), holds `payload.len()` zeroed
+    // bytes, and nothing else can reach it yet.
+    let floats = unsafe {
+        std::slice::from_raw_parts_mut(
+            buffer.borrow(py).data_ptr().cast::<f32>(),
+            payload.len() / 4,
+        )
+    };
+    let (elements, _) = payload.as_chunks::<4>();
+    for (out, le) in floats.iter_mut().zip(elements) {
+        *out = f32::from_le_bytes(*le);
+    }
+    let view = nd_np::ArrayViewD::from_shape(nd_np::IxDyn(&shape), floats).map_err(py_err)?;
+    // SAFETY: the array keeps `buffer` (and so the memory) alive as its base object, and the
+    // buffer never moves or shrinks.
+    let array =
+        unsafe { PyArrayDyn::<f32>::borrow_from_array(&view, buffer.into_bound(py).into_any()) };
+    array.into_py_any(py)
 }
 
 // ---------------------------------------------------------------------------
@@ -3187,7 +3139,9 @@ pub fn parquet_get_rg(
                         .ok_or_else(|| anyhow::anyhow!("parquet stream returned no batch"))?
                         .map_err(|e| anyhow::anyhow!("parquet stream read: {}", e))?;
 
-                    let mut buf: Vec<u8> = Vec::with_capacity(batch.get_array_memory_size() + 512);
+                    let mut buf = crate::memory::PageVec::with_capacity_hint(
+                        batch.get_array_memory_size() + 512,
+                    );
                     {
                         let mut writer = StreamWriter::try_new(&mut buf, &batch.schema())
                             .map_err(|e| anyhow::anyhow!("ipc writer init: {}", e))?;
@@ -3198,7 +3152,7 @@ pub fn parquet_get_rg(
                             .finish()
                             .map_err(|e| anyhow::anyhow!("ipc finish: {}", e))?;
                     }
-                    return Ok(bytes::Bytes::from(buf));
+                    return Ok(buf.into_bytes());
                 }
 
                 // ── 2b. Raw bytes path ────────────────────────────────────────────
@@ -3412,10 +3366,15 @@ impl PyS3AsyncDataLoaderCompat {
         })
     }
 
-    fn __aiter__(&self) -> PyResult<PyBytesAsyncDataLoader> {
+    /// A new iterator for every loop, as `create_async_loader()` gives.
+    fn __aiter__(&self, py: Python<'_>) -> PyResult<Py<PyBytesAsyncDataLoaderIter>> {
         // Show deprecation warning but still work for compatibility
         eprintln!("Warning: PyS3AsyncDataLoader is deprecated. Use create_async_loader() instead: loader = s3dlio.create_async_loader(uri, opts)");
-        Ok(self.inner.clone())
+        PyBytesAsyncDataLoaderIter::spawn_stream(
+            py,
+            self.inner.dataset.clone(),
+            self.inner.opts.clone(),
+        )
     }
 }
 
@@ -4142,11 +4101,6 @@ mod optional_opts_constructor_tests {
         Python::attach(|py| {
             assert_opts_optional(py, "PyS3Dataset", py.get_type::<PyS3Dataset>());
             assert_opts_optional(py, "PyDataset", py.get_type::<PyDataset>());
-            assert_opts_optional(
-                py,
-                "PyS3AsyncDataLoader",
-                py.get_type::<PyS3AsyncDataLoader>(),
-            );
             assert_opts_optional(py, "PyS3DatasetCompat", py.get_type::<PyS3DatasetCompat>());
             assert_opts_optional(
                 py,

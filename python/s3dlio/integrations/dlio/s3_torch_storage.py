@@ -285,8 +285,7 @@ class S3PyTorchConnectorStorage(S3Storage):
         view = None  # derived memoryview of `content`; released in `finally`
         try:
             size = len(content)
-            threshold = _multipart_config.multipart_threshold_bytes()
-            if _multipart_config.multipart_disabled() or size < threshold:
+            if not _multipart_config.use_multipart(id, size):
                 # Single PUT — no three-phase overhead, matches library default behaviour.
                 s3dlio.put_bytes(id, content)
             else:

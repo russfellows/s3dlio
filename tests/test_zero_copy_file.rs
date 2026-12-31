@@ -30,7 +30,7 @@ mod odirect;
 struct CountingAlloc {
     armed: AtomicBool,
     total: AtomicUsize,
-    /// When set, 4096-aligned allocations of exactly `POOL_BUFFER` bytes are not counted: they
+    /// When set, allocations of a pool buffer's layout are not counted: they
     /// are the buffers of a buffer pool, which grows on demand at moments the test cannot pin
     /// down (they are reused, not per-range copies).
     ignore_pool_buffers: AtomicBool,
@@ -48,8 +48,9 @@ impl CountingAlloc {
 
     fn add_layout(&self, layout: &Layout) {
         if self.ignore_pool_buffers.load(Ordering::Relaxed)
-            && layout.align() == 4096
-            && layout.size() == POOL_BUFFER
+            // A page-aligned buffer is asked for a page larger, pointer aligned only.
+            && layout.align() == std::mem::align_of::<usize>()
+            && layout.size() == POOL_BUFFER + 4096
         {
             return;
         }
@@ -98,6 +99,8 @@ const MIB: usize = 1024 * 1024;
 const SLACK: usize = 256 * 1024;
 
 fn arm() {
+    // Recycling off: a recycled buffer is not allocated, so it would not be counted.
+    s3dlio::memory::set_buffer_reserve_limit(0);
     ALLOC.total.store(0, Ordering::SeqCst);
     ALLOC.armed.store(true, Ordering::SeqCst);
 }
@@ -296,8 +299,8 @@ async fn r7_direct_get_range_returns_slice_of_owned_aligned_buffer() {
     assert!(none.is_empty());
 }
 
-/// The `direct://` writer in buffered mode (`direct_io == false`, also the mode a filesystem
-/// without O_DIRECT falls back to) had the same tokio copy as the `file://` writer.
+/// The `direct://` writer in buffered mode (`direct_io == false`, the only buffered mode of
+/// this writer) had the same tokio copy as the `file://` writer.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn w5_direct_writer_buffered_mode_does_not_copy_into_tokio_buffer() {
     let _g = SERIAL.lock().await;
@@ -324,13 +327,14 @@ async fn w5_direct_writer_buffered_mode_does_not_copy_into_tokio_buffer() {
     assert_eq!(std::fs::read(dir.path().join("w5d.bin")).unwrap(), chunk);
 }
 
-/// The `direct://` range-read fallbacks (buffered mode) also read through tokio's buffer.
+/// `direct://` range reads in buffered mode (`direct_io == false`) do not read through tokio's
+/// buffer either.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn r6_direct_buffered_get_range_does_not_copy_through_tokio_buffer() {
     let _g = SERIAL.lock().await;
     let dir = tempfile::tempdir().unwrap();
     // The O_DIRECT-disabled store has no aligned fast path: the range is read by the buffered
-    // fallback.  (A filesystem without O_DIRECT reaches the same fallback after a failed try.)
+    // range read.
     let config = FileSystemConfig {
         direct_io: false,
         ..FileSystemConfig::default()
@@ -436,7 +440,7 @@ async fn r6_direct_buffered_range_engine_reads_straight_into_the_master_buffer()
 }
 
 /// Fix round, item 3: `get_range(uri, offset, Some(u64::MAX))` is "to the end of the file" on
-/// every local store (it was on `direct://` before the buffered fallback was rewritten, which
+/// every local store (it was on `direct://` before its buffered range read was rewritten, which
 /// then tried to allocate `usize::MAX` bytes and panicked). A length beyond the end of the file
 /// is clamped to it; nothing panics.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

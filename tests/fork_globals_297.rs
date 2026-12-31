@@ -143,15 +143,23 @@ fn the_in_place_fill_and_the_npz_builder_work_in_a_fork_child() {
 #[test]
 fn a_streaming_generator_works_in_a_fork_child_of_a_process_that_used_one() {
     let _g = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
-    // dgen-data keeps its OWN global rayon pool (a private OnceLock, not fork-aware): the parent
-    // builds it with a first generator; the child's generator must not wait on it.
+    // dgen-data has a thread pool of its own, which the parent builds with a first large call (one of 32 MiB or more). The
+    // child's generator must not wait on it, and it must have threads of its own: only the forking thread exists there.
+    const LARGE: usize = 64 << 20;
     let fill_all = || {
-        let mut g = s3dlio::data_gen_alt::ObjectGenAlt::new(24 << 20, 1, 1);
-        let mut buf = vec![0u8; 24 << 20];
+        let mut g = s3dlio::data_gen_alt::ObjectGenAlt::new(LARGE, 1, 1);
+        let mut buf = vec![0u8; LARGE];
         g.fill_chunk(&mut buf)
     };
-    assert_eq!(fill_all(), 24 << 20);
-    let status = in_child(|| fill_all() == 24 << 20);
+    let threads = || std::fs::read_dir("/proc/self/task").map_or(0, |d| d.count());
+    assert_eq!(fill_all(), LARGE);
+    let status = in_child(|| {
+        let before = threads();
+        fill_all() == LARGE
+            && (cfg!(not(target_os = "linux"))
+                || s3dlio::data_gen_alt::total_cpus() < 2
+                || threads() > before)
+    });
     assert_eq!(status, 0, "child status {status}");
 }
 

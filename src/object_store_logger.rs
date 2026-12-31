@@ -18,7 +18,8 @@ use std::sync::Arc;
 use std::time::SystemTime;
 
 use crate::object_store::{
-    HeadMetadata, ObjectMetadata, ObjectStore, ObjectWriter, ReceiveProgress, WriterOptions,
+    HeadMetadata, ObjectMetadata, ObjectStore, ObjectWriter, ReceiveProgress, TransferReport,
+    WriterOptions,
 };
 use crate::s3_logger::{LogEntry, Logger};
 
@@ -412,10 +413,14 @@ impl ObjectStore for LoggedObjectStore {
     }
 
     async fn put(&self, uri: &str, data: Bytes) -> Result<()> {
+        self.put_with_report(uri, data).await.map(drop)
+    }
+
+    async fn put_with_report(&self, uri: &str, data: Bytes) -> Result<TransferReport> {
         let start = SystemTime::now();
         let bytes = data.len() as u64;
         // Bytes is zero-copy (reference counted, can be cloned cheaply)
-        let result = self.inner.put(uri, data).await;
+        let result = self.inner.put_with_report(uri, data).await;
         let end = SystemTime::now();
 
         let error = result.as_ref().err().map(|e| e.to_string());

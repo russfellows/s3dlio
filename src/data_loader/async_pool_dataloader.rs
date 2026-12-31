@@ -224,7 +224,7 @@ impl AsyncPoolDataLoader {
             )
             .await
             {
-                eprintln!("AsyncPoolDataLoader error: {}", e);
+                eprintln!("AsyncPoolDataLoader error: {:#}", e);
             }
         });
 
@@ -295,7 +295,7 @@ impl AsyncPoolDataLoader {
                     r = tokio::time::timeout(timeout, store.get(&uri)) => {
                         let result = match r {
                             Ok(Ok(data)) => Ok(data),
-                            Ok(Err(e)) => Err(anyhow::anyhow!("Store error: {}", e)),
+                            Ok(Err(e)) => Err(anyhow::anyhow!("Store error: {:#}", e)),
                             Err(_) => Err(anyhow::anyhow!("Request timeout after {:?}", timeout)),
                         };
                         (index, result)

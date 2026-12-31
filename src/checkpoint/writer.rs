@@ -72,7 +72,7 @@ macro_rules! borrowed_shard_data {
                 // Compatibility form: a borrowed slice cannot be kept alive by a `Bytes`, so this
                 // is the one unavoidable copy of the borrowed API (never made when compressing);
                 // callers that own the data pass `Bytes`.
-                Bytes::copy_from_slice(self.as_shard_slice())
+                crate::memory::page_copy(self.as_shard_slice())
             }
         }
     )+};
@@ -95,7 +95,7 @@ impl<const N: usize> IntoShardBytes for &[u8; N] {
     }
     fn into_shard_bytes(self) -> Bytes {
         // Compatibility form, see the other borrowed forms.
-        Bytes::copy_from_slice(self.as_slice())
+        crate::memory::page_copy(self.as_slice())
     }
 }
 
@@ -370,8 +370,9 @@ impl<'a> Writer<'a> {
     pub async fn write_manifest(&self, layout: &KeyLayout, manifest: &Manifest) -> Result<String> {
         let manifest_key = layout.manifest_key();
         let uri = layout.to_uri(&self.base_uri, &manifest_key);
-        let bytes = serde_json::to_vec_pretty(manifest)?;
-        self.store.put(&uri, Bytes::from(bytes)).await?;
+        self.store
+            .put(&uri, crate::memory::page_json(manifest)?)
+            .await?;
         Ok(manifest_key)
     }
 

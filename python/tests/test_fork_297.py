@@ -589,9 +589,10 @@ if pytest is not None:
         for warm, case in (
             ("sync", "get"),
             ("async", "get_async"),
-            ("datagen", "generate_data"),
         ):
             assert _results(warm)[case]["warns"] == 1, _results(warm)[case]
+        # generated data uses no thread pool of s3dlio: nothing is rebuilt, so nothing to say
+        assert _results("datagen")["generate_data"]["warns"] == 0
         for warm in ("sync", "async", "datagen", "all"):
             for case, rec in _results(warm).items():
                 assert 0 <= rec["warns"] <= 1, rec

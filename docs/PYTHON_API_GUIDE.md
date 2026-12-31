@@ -12,7 +12,9 @@
 > a `bytearray` raises `BufferError` if you resize it meanwhile, and changing its contents is a data
 > race (the uploaded bytes are undefined). To keep the old behaviour (reuse the buffer the moment the
 > call returns) pass `borrow=False`: it costs one copy. `bytes`, `bytes` subclasses, `memoryview` of
-> `bytes` and `BytesView` are immutable and are never copied in either mode. Details:
+> `bytes` and `BytesView` are immutable and are never copied in either mode. (One exception, in every mode:
+> `direct://` copies a source that does not start on a page into an aligned bounce buffer, because `O_DIRECT`
+> cannot read it where it is; see "Page-aligned buffers".) Details:
 > [put_bytes()](#put_bytes--upload-data), [put_many()](#put_many--batch-upload-v0950),
 > [Multi-Endpoint](#multi-endpoint-load-balancing). Every copy that remains anywhere in the library is
 > listed in [Remaining copies (Rule #1)](#remaining-copies-rule-1).
@@ -112,7 +114,7 @@ if s3dlio.exists("s3://my-bucket/data.bin"):
 | `gs://` | `gs://bucket/key` | Google Cloud Storage |
 | `az://` | `az://account/container/key` | Azure Blob Storage |
 | `file://` | `file:///path/to/file` | Local filesystem |
-| `direct://` | `direct:///path/to/file` | Direct I/O (O_DIRECT) — bypasses the OS page cache. **v0.9.95:** correctly routed through `ConfigurableFileSystemObjectStore::with_direct_io()` in `get_many()` (previously silently used buffered I/O). |
+| `direct://` | `direct:///path/to/file` | Direct I/O (O_DIRECT) — bypasses the OS page cache. **v0.9.95:** correctly routed through `ConfigurableFileSystemObjectStore::with_direct_io()` in `get_many()` (previously silently used buffered I/O). Never falls back to buffered I/O: where O_DIRECT fails, the call raises the OS error (#318). |
 
 ---
 
@@ -433,7 +435,8 @@ threads cannot interleave; above that it runs with the GIL released (so large co
 and a Python thread, a C extension or a device that writes to the buffer at that moment is a **data race** with the
 copy (the snapshot is then undefined, and the behaviour is undefined in the Rust sense). Multi-threaded callers that
 mutate shared buffers must therefore serialise the call with their writers. Immutable sources (`bytes`, `bytes`
-subclasses, `memoryview` of `bytes`, `BytesView`) are never copied, in either mode.
+subclasses, `memoryview` of `bytes`, `BytesView`) are never copied, in either mode (except by `direct://` when they
+do not start on a page: a `bytes` usually does not; see [Page-aligned buffers](#page-aligned-buffers)).
 `borrow` is keyword-only: `await s3dlio.put_bytes_async(uri, buf, borrow=False)`.
 
 ### get() — Download Data
@@ -480,10 +483,9 @@ copies it again on the way to Python. The bytes you get back are a `BytesView` o
   error, because it cannot be told from the first partition of a larger blob whose header was stripped.
 * **`file://` and `direct://`.** Reads use positional reads straight into the destination. They no longer pass
   through tokio's internal buffer, which copied every byte (up to 2 MiB at a time) before the caller's buffer.
-* **`direct://` `get_range`** returns a slice of the aligned buffer the kernel filled (no copy) when that buffer is
-  private to the read. A buffer taken from the shared bounce pool must go back to the pool, so that range is
-  copied out once (see "Remaining copies"). `get_range(uri, offset, 2**64 - 1)` reads to the end of the file, as
-  on `file://`; an offset at or past the end returns an empty result.
+* **`direct://` `get_range`** returns a slice of the aligned buffer the kernel filled: no copy. The range engine
+  reads each of its ranges straight into its place in the result. `get_range(uri, offset, 2**64 - 1)` reads to the
+  end of the file, as on `file://`; an offset at or past the end returns an empty result.
 
 ### get_into_async() / head_async() — Read Into Your Own Buffer ✨ New in v0.10.0
 
@@ -583,8 +585,8 @@ stores, with these local specifics:
   (a `bytearray`, or a NumPy slice at an odd offset), is read through the shared bounce pool: the
   kernel fills an aligned bounce buffer and the bytes are copied once into `dst`. That copy cannot be
   avoided (O_DIRECT forbids unaligned memory); it is bounded by the pool's own buffers, never by the
-  size of the object. A file smaller than the store's minimum direct size, and a filesystem that
-  refuses O_DIRECT, are read with ordinary positional reads (still straight into `dst`).
+  size of the object. There is no buffered fallback (#318): on a filesystem that refuses O_DIRECT the
+  call raises `RuntimeError` naming the operation, the file and the OS error; use `file://` there.
 - A Python `bytearray` (and `bytes`-like buffers from `bytearray(n)`) is only 16-byte aligned, so on `direct://` it
   ALWAYS takes the bounce copy. To read with no copy, give `get_into_async` page-aligned memory: an anonymous `mmap`
   (`buf = mmap.mmap(-1, n)`), or a NumPy view cut at a page boundary:
@@ -776,6 +778,51 @@ the op-log.
 
 ## Zero-Copy Data Flow
 
+### Recycled buffers
+
+The memory behind a result of more than 32 MiB (less three pages) and up to 64 MiB (a `BytesView` from a read into one
+buffer, generated data) is reused for later ones once you drop it, so that it need not be faulted in again; smaller ones
+the system allocator reuses itself. Each process keeps up to 1 GiB, or 1/32 of its memory if less, and gives back what
+has been idle for 5 s. With many worker processes, lower `S3DLIO_BUFFER_RESERVE_MB`; 0 turns it off. See
+`Environment_Variables.md`.
+
+### Page-aligned buffers
+
+`direct://` (`O_DIRECT`) can only transfer memory that starts on a page (`s3dlio.PAGE_SIZE`, 4096 on most
+systems). **Every buffer s3dlio allocates to hold object data starts on a page**: what `get()`, `get_range()`,
+`get_many()` and the loaders return, `generate_data()`, `generate_npz_bytes()`, `read_npz()` and so on. Memory
+that someone else allocated is used where it is: Python `bytes`, `bytearray` and NumPy arrays, and chunks the HTTP
+library hands over, are usually not on a page, and `direct://` then copies them once into an aligned bounce
+buffer.
+
+```python
+buf = s3dlio.aligned_buffer(8 * 1024 * 1024)   # writable, zero-filled, starts on a page
+s3dlio.generate_into_buffer(buf)               # filled where it is
+s3dlio.put_bytes("direct:///mnt/data/obj", buf)  # no copy (the last partial block is always bounced)
+
+s3dlio.is_page_aligned(buf)                    # True
+s3dlio.is_page_aligned(memoryview(buf)[1:])    # False
+```
+
+* `aligned_buffer(size)` has the buffer protocol (`memoryview(buf)`, `np.frombuffer(buf, np.uint8)`); the memory
+  lives as long as the object or any view of it. `MemoryError` when the size cannot be had.
+* `generate_into_buffer()` writes straight into any writable, C-contiguous byte buffer. One that does not start on
+  a page is filled all the same, and s3dlio logs one warning per process. `S3DLIO_DIRECT_IO_UNALIGNED` = `allow`
+  silences it, `error` refuses such buffers (here `ValueError`; also for unaligned `direct://` sources and
+  `get_into_async` destinations).
+* `is_page_aligned(obj)` takes anything with the buffer protocol, read-only too. An empty buffer is aligned; a
+  non-contiguous one (a strided view) is not; `TypeError` for other objects.
+* Rust can ask afterwards whether an unaligned source or destination cost a copy:
+  `ObjectStore::put_with_report(uri, data)` returns a `TransferReport` (`copied_because_unaligned`: `None` where the
+  store does not say; `direct://` does, also through the logging and multi-endpoint wrappers),
+  `ReceiveProgress::copied_because_unaligned()` the same for `get_into`, and
+  `file_store_direct::direct_transfer_counters()` gives process-wide totals of `put` and `get_into` transfers, and of
+  those that copied, to read before and after a run.
+* Rust: `s3dlio::memory::is_page_aligned(&[u8])`, and `s3dlio::PageAligned<T>` (for `Bytes`, `&[u8]`,
+  `&mut [u8]`, `Vec<u8>`, `AlignedBuf`, `PooledBuf`), which can only be made by the check and turns into `Bytes`
+  without a copy, for `put`.
+
+
 s3dlio's `get()` returns `BytesView`, a Python object backed by Rust `Bytes` (Arc-counted reference). **No data is copied** when passing through the Rust runtime:
 
 ```
@@ -830,8 +877,8 @@ themselves is outside s3dlio.
 |---|------|-----------------|-----------------|
 | 1 | **Network / SDK chunk into the destination.** Each chunk the transport hands up is copied once into its final place (the buffer `get()` returns, a window of the range-engine buffer, or your buffer in `get_into_async`) | Every read from `s3://`, `az://`, `gs://`. This is the one unavoidable copy: the chunk belongs to the transport. s3dlio makes it exactly once per byte and never again | Cannot be avoided. `get_into_async` makes it straight into memory you own |
 | 1a | The same, for an S3 response **without `Content-Length`** (chunked body): the chunks are kept and joined once, so the peak is 2x the body | Rare (S3 sends `Content-Length` on every GET) | Nothing to do; a body with a `Content-Length` peaks at 1x |
-| 2 | **Transforms.** zstd compression when writing a shard or stream with a compression option; zstd decoding of a `.zst` checkpoint shard; the little-endian `float32` decode of `read_npz` (the stored member is sliced out of the archive in place and CRC-checked, then each element is decoded into the aligned array NumPy takes over, because the member's bytes are only 1-byte aligned inside the archive); inflating a compressed NPZ member | Only when you use compression or `read_npz` | Write checkpoints uncompressed to skip the encoder and decoder. The zstd decoder pre-sizes its output when the frame header records the size (frames written with a known size); frames from the streaming encoder carry no size, so their output grows as it is read |
-| 3 | **O_DIRECT bounce for unaligned memory.** `direct://` cannot use unaligned memory with `O_DIRECT`, so (a) a PUT from a source whose address is not page-aligned is copied once through a reused aligned bounce buffer, and the last partial block is always bounced; (a2) a `get_into_async` into an unaligned destination (an odd address, or the sub-alignment tail of an object whose size is not a multiple of the alignment) is read through the bounce pool and copied once into your buffer; an aligned destination is read straight into it; (b) a range-engine read of a large `direct://` object copies each range once from the aligned read buffer into its window of the (unaligned) result; (c) a `direct://` `get_range` served from the shared bounce pool is copied out once, because the pool buffer is reused | `direct://` with O_DIRECT (what `direct://` uses unless configured otherwise) | Use page-aligned memory for PUTs and for `get_into_async` destinations (a `BytesView` from `s3dlio.get("direct://...")` is aligned; a NumPy array whose `ctypes.data` is a multiple of 4096 is too). A `get_range` whose read buffer is private to the call is returned as a slice with no copy. Buffered `direct://` (O_DIRECT off) has none of these |
+| 2 | **Transforms.** zstd compression when writing a shard or stream with a compression option; zstd decoding of a `.zst` checkpoint shard; the little-endian `float32` decode of `read_npz` (the stored member is sliced out of the archive in place and CRC-checked, then each element is decoded into the page-aligned array NumPy views, because the member's bytes are only 1-byte aligned inside the archive); inflating a compressed NPZ member | Only when you use compression or `read_npz` | Write checkpoints uncompressed to skip the encoder and decoder. The zstd decoder pre-sizes its output when the frame header records the size (frames written with a known size); frames from the streaming encoder carry no size, so their output grows as it is read |
+| 3 | **O_DIRECT bounce for unaligned memory.** `direct://` cannot use unaligned memory with `O_DIRECT`, so (a) a PUT from a source whose address is not page-aligned is copied once through a reused aligned bounce buffer, and the last partial block is always bounced; (a2) a `get_into_async` into an unaligned destination (an odd address, or the sub-alignment tail of an object whose size is not a multiple of the alignment) is read through the bounce pool and copied once into your buffer; an aligned destination is read straight into it; (b) a range-engine read of a large `direct://` object copies only its last partial page | `direct://` with O_DIRECT (what `direct://` uses unless configured otherwise) | Use page-aligned memory for PUTs and for `get_into_async` destinations (a `BytesView` from `s3dlio.get("direct://...")` is aligned; a NumPy array whose `ctypes.data` is a multiple of 4096 is too). Buffered `direct://` (O_DIRECT off) has none of these |
 | 4 | **Non-contiguous source.** A strided, reversed or transposed array/view must be gathered into logical order | Any write that is given such an array | Pass a C-contiguous array (make it contiguous once, up front, with `np.ascontiguousarray`) |
 | 5 | **Object with only `__bytes__()`.** Python builds one `bytes` for it | A payload that is neither a buffer nor `bytes` | Expose the buffer protocol (or pass a `bytes`/`BytesView`) |
 | 6 | **`bytes`-returning compatibility APIs.** A Python `bytes` owns its memory, so building one from a fetched buffer is one copy: `load_checkpoint_with_validation` (returns `bytes`), `bytes(item)` / `bytes(view)`, `ObjectStoreMapDataset(return_type="bytes")`, and `read()` of the file-like reader of `return_type="reader"` (it returns `bytes` slices, as file objects do; the reader itself holds the fetched buffer without copying it) | Only when you call them | `load_checkpoint_with_validation_view` (a `BytesView`), `memoryview(item)` / `np.frombuffer(item)` / `item.data`, `return_type="tensor"` |
@@ -840,6 +887,12 @@ themselves is outside s3dlio.
 | 9 | **Rust API compatibility shapes.** `Writer` / `CheckpointStore::save` take `impl IntoShardBytes`: `Bytes` and `Vec<u8>` are zero copy, while `&[u8]` and the other borrowed forms are copied once, only when the object is stored uncompressed (the encoder reads a slice without a copy). `RangeEngine::download` (closures that return `Bytes`) copies each range into the master buffer; `RangeEngine::download_into_master` has no such copy. `ObjectStore::load_checkpoint_with_validation` returns `Vec<u8>` (taken over from the fetched buffer without a copy when it is the sole owner, otherwise moved or copied once) | Rust callers only | Pass `Bytes`; use `download_into_master`; use `get_with_validation` for a `Bytes` result |
 | 10 | **Multipart writer: signed straddling part.** In a signed upload (the default) a part that spans two `MultipartUploadWriter.write()` calls, and the final short part of an object that spans writes, must be one contiguous request body, so it is gathered once: one copy of at most `part_size` bytes. Writes that are multiples of the part size never copy | `MultipartUploadWriter.write()` of writes that are not multiples of the part size, signed upload | Write multiples of the part size, use `reserve()` / `commit()` with part-sized buffers, or set `S3DLIO_UNSIGNED_PAYLOAD` (the part is then sent as a multi-chunk body with no gather) |
 | 11 | **Multipart writer: sub-threshold coalescing.** A `write()` smaller than the threshold (the part size for a signed upload, 2 KiB for an unsigned one) is copied once into the part buffer instead of being borrowed; so is a `bytes`, `BytesView` or `commit()` smaller than the threshold. This copy is bounded and was measured: for signed sub-part writes borrowing gave no gain beyond run-to-run noise (it was slower at 1 KiB and below), and coalescing needs no lock and no pinned buffer | Small writes through `MultipartUploadWriter` | Write buffers of at least the threshold (borrowed, no copy), or use `reserve()` / `commit()` |
+| 12 | **Format builders given your data.** `build_npz`, `build_multi_npz`, `array_to_npy_bytes`, `build_tfrecord`, `build_tfrecord_with_index`, `build_raw` put data you pass in into an object of their own: one copy, into a buffer of the final size | Rust callers of these functions | `generate_object` (and `generate_npz_bytes`) generate the data inside the object: no copy |
+| 13 | **HDF5 image.** The HDF5 C library builds the file in memory of its own (one copy of the data into it) and copies the image out | `build_hdf5`, HDF5 objects (builds with the `hdf5` feature) | Use another format |
+| 14 | **Growth of a buffer whose final size is not known**, as a `Vec` grows: zstd output of the compressing writers, zstd decoding of a frame without a recorded size, an S3 body without a length (1a), a file that grows while it is read, a multipart buffer that must get larger | Only in those cases | Write uncompressed, or frames with a recorded size |
+| 15 | **Parquet and Arrow encoders.** The Parquet encoder builds each column's pages in its own memory and writes them into s3dlio's buffer; the Parquet loaders serialise record batches to Arrow IPC. Both are format transforms | Parquet generation and loading | None |
+| 16 | **First chunk handed over to a whole-object writer, then more.** `write_owned_bytes` adopts the first `Vec` without a copy; if more data follows, it is copied once into the writer's one buffer (#8) | Rust callers of `write_owned_bytes` | Pass the whole object at once |
+| 17 | **Writable copies of fetched items.** `writable=True` in the PyTorch and JAX/TensorFlow adapters copies each read-only item once into an `aligned_buffer` | Only when you pass it | Read-only tensors |
 
 
 Notes:
@@ -880,7 +933,8 @@ when the call was made. They now read every buffer in place, like `put_bytes`:
   `Task.cancel()` and `asyncio.timeout()` are safe; do not wrap it in `asyncio.shield` (see "Contract for buffers
   that are read in place" under `put_bytes()`). `borrow=False` is the opt-in snapshot: one copy of each MUTABLE
   buffer, taken when the call is made, so you may reuse the buffers immediately.
-* `bytes`, `bytes` subclasses, `memoryview` of `bytes` and `BytesView` are never copied in either mode.
+* `bytes`, `bytes` subclasses, `memoryview` of `bytes` and `BytesView` are never copied in either mode, except by
+  `direct://` when they do not start on a page (see [Page-aligned buffers](#page-aligned-buffers)).
 
 **A failure stops the rest.** Items are admitted in list order (first in, first out), so the first `max_in_flight`
 items start first; with `max_in_flight` above 1 that is the order they *start* in, not the order they finish in. The
@@ -1133,7 +1187,7 @@ awaitable never completes while a native reader of the buffer remains (see "Cont
 place" under `put_bytes()`). `put_all_endpoints` reads the one buffer for every endpoint, with no per-endpoint copy.
 `borrow=False` is the opt-in snapshot: one copy of a mutable buffer, taken when the call is made, so the buffer can
 be reused immediately. `bytes`, `bytes` subclasses, `memoryview` of `bytes` and `BytesView` are never copied in
-either mode. Before 0.10.0 each mutable payload was copied once with the GIL held.
+either mode (`direct://` excepted, as above, for memory that does not start on a page). Before 0.10.0 each mutable payload was copied once with the GIL held.
 
 ```python
 buf = bytearray(payload)
@@ -1178,7 +1232,8 @@ see "MultipartUploadWriter.write(): the buffer is borrowed until close()" below.
   `BufferError`) and **no thread may modify its bytes until the call returns**: a concurrent write is a data race
   and the bytes written are undefined (undefined behaviour in the Rust sense, not just torn data);
 * the export is released **before the call returns**, so the buffer is yours again right after;
-* exact `bytes` and `s3dlio.BytesView` are immutable: they never race and are never copied, in any mode;
+* exact `bytes` and `s3dlio.BytesView` are immutable: they never race and are never copied, in any mode (a
+  `direct://` writer copies memory that does not start on a page);
 * **`copy=True`** (`write_owned_bytes`; `MultipartUploadWriter.write` has it too) first takes ONE snapshot of a mutable
   buffer with the GIL held and releases the export, so you may modify or reuse your buffer as soon as the call has
   started. Use it when another Python thread may write to the buffer during the call. The snapshot is atomic only
@@ -1244,7 +1299,7 @@ with s3dlio.MultipartUploadWriter.from_uri("s3://bucket/big.bin") as w:
   buffer per write, as above). Distinct buffers, and non-overlapping slices of one buffer, are fine.
 * **`copy=True`** takes one independent snapshot of a mutable buffer (GIL held, export released before the call
   returns). `bytes` and `BytesView` are immutable: they are shared with the parts, never held under a lock, and (when
-  they are at least the threshold) never copied.
+  they are at least the threshold) never copied (multipart uploads are S3, so `direct://` does not arise here).
 * **Straddling parts.** Parts are cut from consecutive writes. A part that lies inside one write is a plain slice (no
   copy); writes that are multiples of the part size never copy. A part that **spans two writes** (the unfinished tail
   of the previous write plus the head of this one) is, in a **signed** upload, gathered once into one contiguous body:
@@ -2215,8 +2270,6 @@ Known limits (none observed as a hang):
   handlers, so a busy parent can fork safely: measured 0 hangs in several thousand forked children
   with 4 and 8 parent threads calling s3dlio in a tight loop (see the Changelog). Earlier
   builds hung 1 to 9% of such children; that was s3dlio's own off-GIL drops, not a PyO3 limit.
-- A streaming `Generator` created in a child whose ancestor already created one runs with one
-  thread (dgen-data's pool is not fork-aware): correct, slower.
 - Fork from inside a thread-local destructor is not protected; one-time `OnceLock`/`Lazy`
   initialisation that is running on another thread at the fork, and third-party tables (dashmap,
   tracing), are theoretical windows.

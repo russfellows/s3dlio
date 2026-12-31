@@ -27,16 +27,16 @@ pub enum DataGenAlgorithm {
     Random,
 }
 
-/// Data generation modes for performance optimization.
+/// Data generation modes. Accepted for compatibility: both make the same data at the same speed.
 #[derive(Clone, Copy, Debug, ValueEnum, Deserialize, Serialize)]
 #[clap(rename_all = "kebab-case")] // CLI shows streaming, single-pass
 #[serde(rename_all = "snake_case")] // JSON shows streaming, single_pass
 #[derive(Default)]
 pub enum DataGenMode {
-    /// Streaming generation with configurable chunk size (default, faster for most workloads)
+    /// The default
     #[default]
     Streaming,
-    /// Single-pass generation (legacy, faster for 16-32MB objects)
+    /// The same as `Streaming`
     SinglePass,
 }
 

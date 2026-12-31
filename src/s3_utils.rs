@@ -25,6 +25,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::data_loader::parallel_fetch::DropCancel;
 
+use crate::memory::{zeroed_master, PageVec};
 use bytes::{Bytes, BytesMut};
 #[cfg(feature = "profiling")]
 use tracing::instrument;
@@ -34,7 +35,7 @@ use tracing::{debug, info};
 // data generation helpers
 use crate::config::Config;
 use crate::config::ObjectType;
-use crate::data_gen::generate_object;
+use crate::data_gen::PerObjectData;
 use crate::list_pattern::ListPattern;
 
 // S3 client creation
@@ -1152,22 +1153,20 @@ pub(crate) async fn receive_body_presized(
         if chunks.len() <= 1 {
             return Ok(chunks.pop().unwrap_or_default());
         }
-        let mut whole: Vec<u8> = Vec::new();
-        whole.try_reserve_exact(total).map_err(|e| {
+        let mut whole = PageVec::with_capacity(total).map_err(|e| {
             anyhow::anyhow!("cannot allocate {total} bytes for the response body: {e}")
         })?;
         for chunk in &chunks {
             // Gather copy: a body of unknown length arrived in several chunks and the caller
             // needs it contiguous; this is the one copy (see the function comment).
-            whole.extend_from_slice(chunk);
+            whole.try_extend_from_slice(chunk)?;
         }
-        return Ok(Bytes::from(whole));
+        return Ok(whole.into_bytes());
     };
 
     let expected = usize::try_from(expected)
         .map_err(|_| anyhow::anyhow!("response Content-Length {expected} exceeds usize"))?;
-    let mut buf: Vec<u8> = Vec::new();
-    buf.try_reserve_exact(expected).map_err(|e| {
+    let mut buf = PageVec::with_capacity(expected).map_err(|e| {
         anyhow::anyhow!("cannot allocate {expected} bytes for the response body: {e}")
     })?;
     while let Some(chunk) = body.next().await {
@@ -1176,7 +1175,7 @@ pub(crate) async fn receive_body_presized(
             bail!("response body longer than its Content-Length: got more than {expected} bytes");
         }
         // The one allowed copy: the network chunk into the final destination buffer.
-        buf.extend_from_slice(&chunk);
+        buf.try_extend_from_slice(&chunk)?;
     }
     if buf.len() != expected {
         bail!(
@@ -1184,7 +1183,7 @@ pub(crate) async fn receive_body_presized(
             buf.len()
         );
     }
-    Ok(Bytes::from(buf))
+    Ok(buf.into_bytes())
 }
 
 /// [`receive_body_presized`] for a `GetObject` response: sized from the response's own
@@ -1576,7 +1575,7 @@ async fn concurrent_range_get_impl(
     // `BytesMut` view into the shared allocation, leaving `master` holding
     // the remainder. Assemble later via `unsplit` in the same ascending
     // order to trigger the O(1) contiguous fast path.
-    let mut master = BytesMut::zeroed(total_bytes);
+    let mut master = zeroed_master(total_bytes);
     let mut segments: Vec<BytesMut> = Vec::with_capacity(ranges.len());
     for (range_start, range_end) in &ranges {
         let seg_len = (range_end - range_start) as usize;
@@ -3328,16 +3327,10 @@ pub(crate) fn put_objects_with_random_data_and_type_logged(
         max_in_flight
     );
 
-    let buffer: Bytes = generate_object(&config)?; // or: Bytes::from(generate_object(&config)?)
-    let uris_vec = uris.to_vec(); // own for 'static
-    debug!(
-        "Uploading buffer of {} bytes to {} URIs",
-        buffer.len(),
-        uris_vec.len()
-    );
-    put_objects_parallel_with_progress_logged(
-        uris_vec,
-        buffer,
+    let payload = ObjectPayload::OwnForEach(PerObjectData::new(config)?);
+    put_payload_parallel(
+        uris.to_vec(), // own for 'static
+        payload,
         max_in_flight,
         progress_callback,
         logger,
@@ -3497,6 +3490,14 @@ pub(crate) fn put_objects_parallel_with_progress(
     )
 }
 
+/// What an upload of several objects sends.
+enum ObjectPayload {
+    /// The caller's bytes, the same to every URI (ref-counted, never copied).
+    SameForAll(Bytes),
+    /// Generated data, other data for every object.
+    OwnForEach(PerObjectData),
+}
+
 /// [`put_objects_parallel_with_progress`] writing its rows to `logger` (the snapshot a Python
 /// `*_async` call took when it was made, #294) instead of the op-log active when this runs.
 pub(crate) fn put_objects_parallel_with_progress_logged(
@@ -3506,21 +3507,42 @@ pub(crate) fn put_objects_parallel_with_progress_logged(
     progress_callback: Option<Arc<crate::progress::ProgressCallback>>,
     logger: Option<crate::s3_logger::Logger>,
 ) -> anyhow::Result<()> {
+    put_payload_parallel(
+        uris,
+        ObjectPayload::SameForAll(data),
+        max_in_flight,
+        progress_callback,
+        logger,
+    )
+}
+
+fn put_payload_parallel(
+    uris: Vec<String>,
+    payload: ObjectPayload,
+    max_in_flight: usize,
+    progress_callback: Option<Arc<crate::progress::ProgressCallback>>,
+    logger: Option<crate::s3_logger::Logger>,
+) -> anyhow::Result<()> {
     // Issue #211: a limit of 0 would hang; refuse it before anything else.
     crate::concurrency::require_concurrency_at_least_one("max_in_flight", max_in_flight)?;
 
+    let payload = Arc::new(payload);
     run_on_global_rt(async move {
         let sem = Arc::new(Semaphore::new(max_in_flight));
         let mut futs = FuturesUnordered::new();
 
         for uri in uris.into_iter() {
             let sem = Arc::clone(&sem);
-            let payload = data.clone(); // zero-copy clone
+            let payload = Arc::clone(&payload);
             let progress = progress_callback.clone();
             let logger = logger.clone(); // clone logger for each task
 
             futs.push(tokio::spawn(async move {
                 let _permit = sem.acquire_owned().await.unwrap();
+                let payload = match payload.as_ref() {
+                    ObjectPayload::SameForAll(data) => data.clone(), // zero-copy clone
+                    ObjectPayload::OwnForEach(data) => data.next().await?,
+                };
 
                 // Capture len before move (Bytes is cheap to clone, but we only need len)
                 let payload_len = payload.len() as u64;

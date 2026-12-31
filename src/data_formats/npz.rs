@@ -1,12 +1,62 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 // SPDX-FileCopyrightText: 2025 Russ Fellows <russ.fellows@gmail.com>
 
+use crate::memory::PageVec;
 use anyhow::{anyhow, Context, Result};
 use bytes::Bytes;
 use ndarray::ArrayD;
 use std::borrow::Cow;
-use std::io::{Cursor, Read, Write};
+use std::io::{Cursor, Read, Seek, SeekFrom, Write};
 use zip::{read::ZipArchive, write::FileOptions, CompressionMethod, ZipWriter};
+
+/// `Write` + `Seek` over a [`PageVec`], for the zip writer.
+struct PageCursor {
+    out: PageVec,
+    at: usize,
+}
+
+impl PageCursor {
+    fn with_capacity(capacity: usize) -> Result<Self> {
+        Ok(Self {
+            out: PageVec::with_capacity(capacity)?,
+            at: 0,
+        })
+    }
+
+    fn into_bytes(self) -> Bytes {
+        self.out.into_bytes()
+    }
+}
+
+impl Write for PageCursor {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        // The zip writer seeks back to patch headers, never past the end.
+        let over = data.len().min(self.out.len() - self.at);
+        self.out.as_mut_slice()[self.at..self.at + over].copy_from_slice(&data[..over]);
+        self.out.write_all(&data[over..])?;
+        self.at += data.len();
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Seek for PageCursor {
+    fn seek(&mut self, to: SeekFrom) -> std::io::Result<u64> {
+        let at = match to {
+            SeekFrom::Start(n) => i128::from(n),
+            SeekFrom::End(n) => self.out.len() as i128 + i128::from(n),
+            SeekFrom::Current(n) => self.at as i128 + i128::from(n),
+        };
+        self.at = usize::try_from(at)
+            .ok()
+            .filter(|at| *at <= self.out.len())
+            .ok_or(std::io::ErrorKind::InvalidInput)?;
+        Ok(self.at as u64)
+    }
+}
 
 /// Serialize an ndarray ArrayD<f32> to NPY 1.0 format as Bytes (zero-copy).
 ///
@@ -36,58 +86,53 @@ use zip::{read::ZipArchive, write::FileOptions, CompressionMethod, ZipWriter};
 /// # Ok::<(), anyhow::Error>(())
 /// ```
 pub fn array_to_npy_bytes(array: &ArrayD<f32>) -> Result<Bytes> {
-    // Build NPY 1.0 header
-    let shape_str = array
-        .shape()
+    let total = f32_npy_header(array.shape()).len() + array.len() * std::mem::size_of::<f32>();
+    let mut buffer = PageVec::with_capacity(total)?;
+    write_npy(&mut buffer, array)?;
+    Ok(buffer.into_bytes())
+}
+
+/// The NPY 1.0 header of a little-endian `float32` array, padded to 64 bytes.
+fn f32_npy_header(shape: &[usize]) -> Vec<u8> {
+    let shape_str = shape
         .iter()
         .map(|d| d.to_string())
         .collect::<Vec<_>>()
         .join(", ");
+    let dict = format!("{{'descr': '<f4', 'fortran_order': False, 'shape': ({shape_str}), }}");
+    npy_frame(&dict)
+}
 
-    let header = format!(
-        "{{'descr': '<f4', 'fortran_order': False, 'shape': ({}), }}",
-        shape_str
-    );
-
-    // NPY 1.0 header must be divisible by 64 bytes (after magic + version + header_len)
-    let header_len = header.len() + 1; // +1 for newline
+/// Magic, version, length, `dict`, spaces and a newline: an NPY 1.0 header of a multiple of 64
+/// bytes.
+fn npy_frame(dict: &str) -> Vec<u8> {
+    let header_len = dict.len() + 1; // +1 for newline
     let padding = (64 - ((6 + 2 + 2 + header_len) % 64)) % 64;
+    let mut result = Vec::with_capacity(6 + 2 + 2 + header_len + padding);
+    result.extend_from_slice(b"\x93NUMPY\x01\x00");
+    result.extend_from_slice(&((header_len + padding) as u16).to_le_bytes());
+    result.extend_from_slice(dict.as_bytes());
+    result.extend(std::iter::repeat_n(b' ', padding));
+    result.push(b'\n');
+    result
+}
 
-    // Calculate total size
-    let data_size = array.len() * std::mem::size_of::<f32>();
-    let total_size = 6 + 2 + 2 + header_len + padding + data_size;
-    let mut buffer = Vec::with_capacity(total_size);
-
-    // Write magic number
-    buffer.write_all(b"\x93NUMPY")?;
-
-    // Write version (1.0)
-    buffer.write_all(&[1, 0])?;
-
-    // Write header length (little-endian u16)
-    let header_data_len = (header_len + padding) as u16;
-    buffer.write_all(&header_data_len.to_le_bytes())?;
-
-    // Write header with padding and newline
-    buffer.write_all(header.as_bytes())?;
-    buffer.write_all(&vec![b' '; padding])?;
-    buffer.write_all(b"\n")?;
-
-    // Write data (zero-copy if contiguous, iteration if not)
+/// The bytes of a `.npy` member of `array`, written into `out`.
+fn write_npy<W: Write>(out: &mut W, array: &ArrayD<f32>) -> Result<()> {
+    let header = f32_npy_header(array.shape());
+    out.write_all(&header)?;
     if let Some(slice) = array.as_slice_memory_order() {
-        // Zero-copy path: array is contiguous in memory
+        // SAFETY: the same memory, seen as bytes.
         let bytes = unsafe {
             std::slice::from_raw_parts(slice.as_ptr() as *const u8, std::mem::size_of_val(slice))
         };
-        buffer.write_all(bytes)?;
+        out.write_all(bytes)?;
     } else {
-        // Fallback: array is not contiguous, iterate elements
         for value in array.iter() {
-            buffer.write_all(&value.to_le_bytes())?;
+            out.write_all(&value.to_le_bytes())?;
         }
     }
-
-    Ok(Bytes::from(buffer))
+    Ok(())
 }
 
 fn make_npy_header(shape: usize) -> Vec<u8> {
@@ -112,8 +157,12 @@ fn make_npy_header(shape: usize) -> Vec<u8> {
 /// Build an **entire** .npz archive in memory and return it.
 ///
 /// Legacy single-array builder. Use `build_multi_npz()` for multiple arrays.
+///
+/// `data` is the caller's, so it is copied once, into the archive.
 pub fn build_npz(elements: usize, _element_size: usize, data: &[u8]) -> Result<Bytes> {
-    let mut cursor = Cursor::new(Vec::<u8>::new());
+    let header = make_npy_header(elements);
+    let mut cursor =
+        PageCursor::with_capacity(header.len() + data.len() + ZIP_ENTRY_ROOM + ZIP_END_ROOM)?;
     {
         let mut zip = ZipWriter::new(&mut cursor);
         //
@@ -124,12 +173,12 @@ pub fn build_npz(elements: usize, _element_size: usize, data: &[u8]) -> Result<B
             FileOptions::default().compression_method(CompressionMethod::Stored);
 
         zip.start_file("data.npy", opts)?;
-        zip.write_all(&make_npy_header(elements))?; // HEADER KEPT
+        zip.write_all(&header)?; // HEADER KEPT
         zip.write_all(data)?;
         zip.finish()?;
     } // <- ZipWriter dropped, borrow ends
 
-    Ok(Bytes::from(cursor.into_inner()))
+    Ok(cursor.into_bytes())
 }
 
 /// Build an NPZ archive with multiple named arrays (zero-copy).
@@ -144,10 +193,9 @@ pub fn build_npz(elements: usize, _element_size: usize, data: &[u8]) -> Result<B
 /// - Array names become filenames (with .npy extension added automatically)
 /// - No compression (CompressionMethod::Stored) for maximum I/O performance
 ///
-/// # Zero-Copy Strategy
-/// - Uses `array_to_npy_bytes()` which returns Arc-backed `Bytes`
-/// - Multiple arrays share memory allocation when possible
-/// - Returns `Bytes` for efficient cloning/slicing
+/// # Copies
+/// - One allocation of the archive's size; each array is copied into it once
+/// - Returns a page-aligned `Bytes`
 ///
 /// # PyTorch/NumPy Compatibility
 /// - Fully compatible with `numpy.load()` and `numpy.savez()`
@@ -176,7 +224,18 @@ pub fn build_multi_npz(arrays: Vec<(&str, &ArrayD<f32>)>) -> Result<Bytes> {
         return Err(anyhow!("Cannot create NPZ with zero arrays"));
     }
 
-    let mut cursor = Cursor::new(Vec::<u8>::new());
+    // One allocation of the archive's size: the arrays are copied into it once, and nothing
+    // grows.
+    let room: usize = arrays
+        .iter()
+        .map(|(name, array)| {
+            f32_npy_header(array.shape()).len()
+                + array.len() * std::mem::size_of::<f32>()
+                + 2 * name.len()
+                + ZIP_ENTRY_ROOM
+        })
+        .sum();
+    let mut cursor = PageCursor::with_capacity(room + ZIP_END_ROOM)?;
     {
         let mut zip = ZipWriter::new(&mut cursor);
         let opts: FileOptions<()> =
@@ -194,19 +253,14 @@ pub fn build_multi_npz(arrays: Vec<(&str, &ArrayD<f32>)>) -> Result<Bytes> {
             zip.start_file(&npy_name, opts)
                 .with_context(|| format!("Failed to create NPZ entry: {}", npy_name))?;
 
-            // Convert array to NPY format (zero-copy)
-            let npy_bytes = array_to_npy_bytes(array)
-                .with_context(|| format!("Failed to serialize array: {}", name))?;
-
-            // Write NPY bytes to ZIP
-            zip.write_all(&npy_bytes)
+            write_npy(&mut zip, array)
                 .with_context(|| format!("Failed to write NPZ entry: {}", npy_name))?;
         }
 
         zip.finish().context("Failed to finalize NPZ archive")?;
     }
 
-    Ok(Bytes::from(cursor.into_inner()))
+    Ok(cursor.into_bytes())
 }
 
 // =============================================================================
@@ -228,17 +282,7 @@ fn build_npy_header_typed(shape: &[usize], dtype_str: &str) -> Vec<u8> {
     };
     let dict =
         format!("{{'descr': '{dtype_str}', 'fortran_order': False, 'shape': {shape_tuple}, }}");
-    let header_len = dict.len() + 1; // +1 for newline
-    let padding = (64 - ((6 + 2 + 2 + header_len) % 64)) % 64;
-    let header_data_len = (header_len + padding) as u16;
-
-    let mut result = Vec::with_capacity(6 + 2 + 2 + header_len + padding);
-    result.extend_from_slice(b"\x93NUMPY\x01\x00");
-    result.extend_from_slice(&header_data_len.to_le_bytes());
-    result.extend_from_slice(dict.as_bytes());
-    result.extend(std::iter::repeat_n(b' ', padding));
-    result.push(b'\n');
-    result
+    npy_frame(&dict)
 }
 
 /// Infer element size in bytes from an NPY dtype string.
@@ -309,132 +353,157 @@ fn write_eocd(dst: &mut [u8], num_entries: u16, cd_size: u32, cd_offset: u32) {
     dst[20..22].copy_from_slice(&0u16.to_le_bytes());
 }
 
+/// Room the zip writer needs for one entry besides its name and data (both headers, with what
+/// extra fields it may add), and for the end of the archive.
+const ZIP_ENTRY_ROOM: usize = 256;
+const ZIP_END_ROOM: usize = 256;
+
+const ZIP_LOCAL_BYTES: usize = 30;
+const ZIP_CENTRAL_BYTES: usize = 46;
+const ZIP_END_BYTES: usize = 22;
+
+/// One STORED member of an archive that is laid out in place.
+struct Member<'a> {
+    name: &'a [u8],
+    npy_header: Vec<u8>,
+    data_len: usize,
+}
+
+/// Where the parts of an archive of `members` go, and how long it is.
+fn archive_len(members: &[Member<'_>]) -> Result<usize> {
+    let mut total = ZIP_END_BYTES;
+    for m in members {
+        let size = m
+            .npy_header
+            .len()
+            .checked_add(m.data_len)
+            .and_then(|n| n.checked_add(ZIP_LOCAL_BYTES + ZIP_CENTRAL_BYTES + 2 * m.name.len()))
+            .ok_or_else(|| anyhow!("NPZ archive is too large"))?;
+        total = total
+            .checked_add(size)
+            .ok_or_else(|| anyhow!("NPZ archive is too large"))?;
+    }
+    // Its size fields have 32 bits (no ZIP64): more would be cut off, and the file unreadable.
+    if total >= u32::MAX as usize {
+        return Err(anyhow!(
+            "an NPZ archive of {total} bytes is not possible: it must be below 4 GiB"
+        ));
+    }
+    Ok(total)
+}
+
+/// Write the whole archive into `buf` (`archive_len` bytes; every byte is written). `fill(i,
+/// data)` writes the data of member `i` where it belongs; the CRCs are computed afterwards.
+fn write_archive(buf: &mut [u8], members: &[Member<'_>], mut fill: impl FnMut(usize, &mut [u8])) {
+    let mut at = 0;
+    let mut entries = Vec::with_capacity(members.len());
+    for (i, m) in members.iter().enumerate() {
+        let local = at;
+        let npy = local + ZIP_LOCAL_BYTES + m.name.len();
+        let data = npy + m.npy_header.len();
+        at = data + m.data_len;
+        buf[npy..data].copy_from_slice(&m.npy_header);
+        fill(i, &mut buf[data..at]);
+        let crc = crc32fast::hash(&buf[npy..at]);
+        let size = (at - npy) as u32;
+        write_local_file_header(&mut buf[local..], m.name, crc, size);
+        entries.push((local as u32, crc, size));
+    }
+    let directory = at;
+    for (m, (local, crc, size)) in members.iter().zip(&entries) {
+        write_central_dir_entry(&mut buf[at..], m.name, *size, *crc, *local);
+        at += ZIP_CENTRAL_BYTES + m.name.len();
+    }
+    write_eocd(
+        &mut buf[at..],
+        members.len() as u16,
+        (at - directory) as u32,
+        directory as u32,
+    );
+    debug_assert_eq!(buf.len(), at + ZIP_END_BYTES, "NPZ size mismatch");
+}
+
+/// The archive of `members`, built in place in one page-aligned buffer.
+fn page_archive(members: &[Member<'_>], fill: impl FnMut(usize, &mut [u8])) -> Result<Bytes> {
+    let total = archive_len(members)?;
+    // SAFETY: `write_archive` writes every byte (its `fill` writes all of the data).
+    let buf = unsafe { PageVec::filled(total, |out| write_archive(out, members, fill)) }?;
+    Ok(buf.into_bytes())
+}
+
+/// The `generate_object` NPZ: one `data.npy` of `data_len` generated bytes (compatible with
+/// [`build_npz`]), generated where they belong.
+pub(crate) fn npz_object(
+    elements: usize,
+    data_len: usize,
+    dedup: usize,
+    compress: usize,
+) -> Result<Bytes> {
+    let member = Member {
+        name: b"data.npy",
+        npy_header: make_npy_header(elements),
+        data_len,
+    };
+    if u32::try_from(member.npy_header.len().saturating_add(data_len)).is_err() {
+        return Err(anyhow!("NPZ member of {data_len} bytes needs ZIP64"));
+    }
+    page_archive(&[member], |_, out| {
+        crate::data_gen::fill_controlled_data(out, dedup, compress)
+    })
+}
+
+/// The two members of the generated `x.npy` / `y.npy` archive.
+fn xy_members(shape: &[usize], dtype_str: &str, num_samples: usize) -> [Member<'static>; 2] {
+    let elem_size = dtype_element_size(dtype_str);
+    [
+        Member {
+            name: b"x.npy",
+            npy_header: build_npy_header_typed(shape, dtype_str),
+            data_len: shape.iter().product::<usize>() * elem_size,
+        },
+        Member {
+            name: b"y.npy",
+            npy_header: build_npy_header_typed(&[num_samples], "<i8"),
+            data_len: num_samples * 8,
+        },
+    ]
+}
+
+/// `x.npy` is random data (other data in every call), `y.npy` int64 zeros (labels).
+fn fill_xy(member: usize, out: &mut [u8]) {
+    if member == 0 {
+        crate::data_gen::fill_controlled_data(out, 1, 1);
+    } else {
+        out.fill(0);
+    }
+}
+
 /// Build a complete NPZ archive with random data.
 ///
-/// Uses a single Vec<u8> allocation.  Rayon fills the x-data region directly
-/// into the output buffer (no intermediate copy), then crc32fast computes the
-/// checksum over the already-hot pages.
+/// Uses a single allocation. dgen-data fills the x-data region directly into the output buffer
+/// (no intermediate copy), then crc32fast computes the checksum over the already-hot pages.
 ///
 /// # NPZ structure
 /// ```text
 /// x.npy  -- dtype array with the given shape, filled with random bytes
 /// y.npy  -- int64 array of shape (num_samples,) containing zeros (labels)
 /// ```
+///
+/// Returns a `Vec`, which cannot promise a page boundary: see [`generate_npz_object`].
 pub fn generate_npz_bytes_raw(
     shape: &[usize],
     dtype_str: &str,
     num_samples: usize,
 ) -> Result<Vec<u8>> {
-    use rand::{RngCore, SeedableRng};
-    use rand_xoshiro::Xoshiro256PlusPlus;
-    use rayon::prelude::*;
-
-    let npy_hdr_x = build_npy_header_typed(shape, dtype_str);
-    let npy_hdr_y = build_npy_header_typed(&[num_samples], "<i8");
-
-    let elem_size = dtype_element_size(dtype_str);
-    let x_data_size: usize = shape.iter().product::<usize>() * elem_size;
-    let y_data_size: usize = num_samples * 8;
-    let x_npy_size: usize = npy_hdr_x.len() + x_data_size;
-    let y_npy_size: usize = npy_hdr_y.len() + y_data_size;
-
-    let name_x: &[u8] = b"x.npy";
-    let name_y: &[u8] = b"y.npy";
-
-    // ZIP structural constants
-    const LOCAL_BASE: usize = 30;
-    const CD_BASE: usize = 46;
-    let x_local_hdr = LOCAL_BASE + name_x.len();
-    let y_local_hdr = LOCAL_BASE + name_y.len();
-    let x_cd_entry = CD_BASE + name_x.len();
-    let y_cd_entry = CD_BASE + name_y.len();
-
-    // Exact byte offsets
-    let off_x_local: usize = 0;
-    let off_x_npy_hdr: usize = off_x_local + x_local_hdr;
-    let off_x_data: usize = off_x_npy_hdr + npy_hdr_x.len();
-
-    let off_y_local: usize = off_x_data + x_data_size;
-    let off_y_npy_hdr: usize = off_y_local + y_local_hdr;
-    let off_y_data: usize = off_y_npy_hdr + npy_hdr_y.len();
-
-    let off_cd: usize = off_y_data + y_data_size;
-    let off_cd_y: usize = off_cd + x_cd_entry;
-    let off_eocd: usize = off_cd_y + y_cd_entry;
-    let total: usize = off_eocd + 22;
-
-    // Single allocation -- zeroed, then fully overwritten before returning.
-    let mut buf: Vec<u8> = vec![0u8; total];
-
-    // x.npy local header (placeholder CRC/size, patched below)
-    write_local_file_header(&mut buf[off_x_local..], name_x, 0, 0);
-
-    // x.npy NPY header
-    buf[off_x_npy_hdr..off_x_npy_hdr + npy_hdr_x.len()].copy_from_slice(&npy_hdr_x);
-
-    // x.npy random data -- Rayon writes directly into output buffer (no copy)
-    // Each 2 MiB chunk gets a unique seed; page faults distributed across all cores.
-    const CHUNK: usize = 2 * 1024 * 1024;
-    // Runs inside s3dlio's own, fork-aware rayon pool, never rayon's global one (#297).
-    crate::s3_client::with_rayon_pool(|| {
-        buf[off_x_data..off_x_data + x_data_size]
-            .par_chunks_mut(CHUNK)
-            .enumerate()
-            .for_each(|(i, chunk)| {
-                let mut rng = Xoshiro256PlusPlus::seed_from_u64(i as u64);
-                rng.fill_bytes(chunk);
-            });
-    });
-
-    // CRC32 over x.npy content -- pages already hot, fast L3/RAM read
-    let crc_x = crc32fast::hash(&buf[off_x_npy_hdr..off_x_npy_hdr + x_npy_size]);
-
-    // Patch x.npy local header
-    let x_npy_size_u32 = x_npy_size as u32;
-    buf[off_x_local + 14..off_x_local + 18].copy_from_slice(&crc_x.to_le_bytes());
-    buf[off_x_local + 18..off_x_local + 22].copy_from_slice(&x_npy_size_u32.to_le_bytes());
-    buf[off_x_local + 22..off_x_local + 26].copy_from_slice(&x_npy_size_u32.to_le_bytes());
-
-    // y.npy local header
-    write_local_file_header(&mut buf[off_y_local..], name_y, 0, 0);
-
-    // y.npy NPY header
-    buf[off_y_npy_hdr..off_y_npy_hdr + npy_hdr_y.len()].copy_from_slice(&npy_hdr_y);
-
-    // y.npy data (int64 zeros)
-    buf[off_y_data..off_y_data + y_data_size].fill(0);
-
-    // CRC32 for y.npy
-    let crc_y = crc32fast::hash(&buf[off_y_npy_hdr..off_y_npy_hdr + y_npy_size]);
-
-    // Patch y.npy local header
-    let y_npy_size_u32 = y_npy_size as u32;
-    buf[off_y_local + 14..off_y_local + 18].copy_from_slice(&crc_y.to_le_bytes());
-    buf[off_y_local + 18..off_y_local + 22].copy_from_slice(&y_npy_size_u32.to_le_bytes());
-    buf[off_y_local + 22..off_y_local + 26].copy_from_slice(&y_npy_size_u32.to_le_bytes());
-
-    // Central directory
-    write_central_dir_entry(
-        &mut buf[off_cd..],
-        name_x,
-        x_npy_size_u32,
-        crc_x,
-        off_x_local as u32,
-    );
-    write_central_dir_entry(
-        &mut buf[off_cd_y..],
-        name_y,
-        y_npy_size_u32,
-        crc_y,
-        off_y_local as u32,
-    );
-
-    // EOCD
-    let cd_total = (x_cd_entry + y_cd_entry) as u32;
-    write_eocd(&mut buf[off_eocd..], 2, cd_total, off_cd as u32);
-
-    debug_assert_eq!(buf.len(), total, "NPZ size mismatch");
+    let members = xy_members(shape, dtype_str, num_samples);
+    let mut buf = vec![0u8; archive_len(&members)?];
+    write_archive(&mut buf, &members, fill_xy);
     Ok(buf)
+}
+
+/// [`generate_npz_bytes_raw`] as a page-aligned `Bytes`.
+pub fn generate_npz_object(shape: &[usize], dtype_str: &str, num_samples: usize) -> Result<Bytes> {
+    page_archive(&xy_members(shape, dtype_str, num_samples), fill_xy)
 }
 
 // =============================================================================
@@ -456,6 +525,16 @@ pub fn generate_npz_bytes_raw(
 /// # Ok::<(), anyhow::Error>(())
 /// ```
 pub fn read_npy_bytes(data: &[u8]) -> Result<ArrayD<f32>> {
+    let (shape, payload) = parse_npy_f32(data)?;
+    // Format decode (a copy): the source bytes are only 1-byte aligned inside an archive, so
+    // they cannot be viewed as `&[f32]` in place; each element is read unaligned.
+    let (elements, _) = payload.as_chunks::<4>();
+    let float_data: Vec<f32> = elements.iter().map(|b| f32::from_le_bytes(*b)).collect();
+    ArrayD::from_shape_vec(shape, float_data).context("Failed to create ndarray from NPY data")
+}
+
+/// The shape and the little-endian `float32` bytes of an NPY 1.0 file.
+pub(crate) fn parse_npy_f32(data: &[u8]) -> Result<(Vec<usize>, &[u8])> {
     // Parse NPY header
     if data.len() < 10 {
         return Err(anyhow!("NPY file too short (< 10 bytes)"));
@@ -531,15 +610,7 @@ pub fn read_npy_bytes(data: &[u8]) -> Result<ArrayD<f32>> {
         ));
     }
 
-    // Format decode (the one copy of the NPZ read): the little-endian f32 payload is decoded
-    // into the owned, aligned `Vec<f32>` the ndarray (and then the numpy array) takes over. The
-    // source bytes are only 1-byte aligned inside the archive, so they cannot be viewed as
-    // `&[f32]` in place; each element is read unaligned.
-    let (elements, _) = data[data_start..data_end].as_chunks::<4>();
-    let float_data: Vec<f32> = elements.iter().map(|b| f32::from_le_bytes(*b)).collect();
-
-    // Create ndarray
-    ArrayD::from_shape_vec(shape, float_data).context("Failed to create ndarray from NPY data")
+    Ok((shape, &data[data_start..data_end]))
 }
 
 /// Parse shape tuple from NPY header string.
@@ -705,4 +776,32 @@ pub fn list_npz_arrays(data: &[u8]) -> Result<Vec<String>> {
         .collect();
 
     Ok(names)
+}
+
+#[cfg(test)]
+mod raw_archive_tests {
+    use super::{generate_npz_bytes_raw, generate_npz_object};
+
+    /// Sizes from 4 GiB on used to be cut to 32 bits, which gave a file that nothing can read.
+    #[test]
+    fn an_archive_of_four_gib_is_refused_before_any_memory_is_taken() {
+        let shape = [1 << 30];
+        let error = generate_npz_object(&shape, "<f4", 1).expect_err("4 GiB of data");
+        assert!(error.to_string().contains("4 GiB"), "{error}");
+        assert!(generate_npz_bytes_raw(&shape, "<f4", 1).is_err());
+    }
+
+    /// Two archives of one shape used to be the same, byte for byte.
+    #[test]
+    fn two_raw_archives_have_different_data() {
+        let make = || generate_npz_bytes_raw(&[64, 1024, 16], "<f4", 1).expect("npz");
+        let (a, b) = (make(), make());
+        assert_eq!(a.len(), b.len());
+        let same = a.iter().zip(&b).filter(|(x, y)| x == y).count();
+        assert!(
+            same < a.len() / 100,
+            "{same} of {} bytes are equal",
+            a.len()
+        );
+    }
 }

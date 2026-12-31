@@ -679,7 +679,8 @@ impl NodePool {
     ) -> Result<Vec<AlignedBuf>, AlignedAllocError> {
         let mut bufs = Vec::with_capacity(2 * pairs);
         for _ in 0..2 * pairs {
-            let mut b = AlignedBuf::new(size, align)?;
+            // Never recycled memory: its pages would already be on some node.
+            let mut b = AlignedBuf::new_fresh(size, align)?;
             #[cfg(target_os = "linux")]
             if let Some(node) = mbind_node {
                 mbind_to_node(b.as_mut_ptr(), size, node);
@@ -925,7 +926,7 @@ fn pool_for_current_node() -> Option<&'static NodePool> {
     let idx = idx.min(pools.len() - 1);
     let cfg = config();
     pools[idx].get_or_create(BOUNCE_POOL_RETRY, || {
-        let align = DEFAULT_PAGE_SIZE.max(crate::file_store_direct::system_page_size());
+        let align = DEFAULT_PAGE_SIZE.max(crate::memory::page_size());
         NodePool::create(topo, idx, cfg, align)
     })
 }

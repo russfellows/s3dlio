@@ -1,5 +1,196 @@
 # s3dlio Changelog
 
+## Version 0.11.0 — 2026-12-30 — `direct://` does direct I/O or returns the error (#318, behavior change); generated data is random and differs for every object; every buffer starts on a page (#312)
+
+**Read this before you update.** `direct://` no longer falls back to buffered I/O. The same seed gives other data than before. `put()` makes data
+for every object, so it needs memory for `max_in_flight` objects. A few public Rust constants of the old data generators are gone.
+
+### Changed — buffers above 32 MiB are recycled
+
+A buffer of more than 32 MiB (less three pages) is mapped by the system allocator and faulted in page by page every time
+one is made. Such buffers, up to 64 MiB, are now kept when dropped and given to the next one of a near size: whole-object
+and range reads that go into one buffer, and generated data. Reads that are assembled from ranges (the range engine, the
+concurrent ranged S3 download, ranged Azure reads) still take fresh memory, and smaller and larger buffers are left to
+the allocator. Nothing waits for a buffer, and holding results for as long as you like costs nobody else. Each process
+keeps at most 1 GiB idle, or 1/32 of its memory (the machine's, or the tightest control-group limit on it) if that is
+less. What has been idle for 5 s is freed and handed back to the system, also by a process that has gone quiet (a thread
+does it, and ends when nothing is idle). `S3DLIO_BUFFER_RESERVE_MB` sets the bound; 0 turns recycling off. New in Rust:
+`memory::buffer_reserve_stats()` and `memory::set_buffer_reserve_limit()` (lowering it frees the excess at once). This
+relies on how glibc behaves; with another allocator everything is as correct, and speed depends on that allocator.
+
+### Added — a `direct://` transfer says whether unaligned memory cost a copy
+
+`ObjectStore::put_with_report` (a default method: stores that do not report say "unknown"), the `TransferReport` it
+returns, `ReceiveProgress::copied_because_unaligned()`, and `direct_transfer_counters()` (process-wide totals). Nothing
+existing changes its signature.
+
+### Added — `S3DLIO_DIRECT_IO_UNALIGNED`: what `direct://` does with unaligned caller memory
+
+`warn` (default: use it, copy it, say so once per process), `allow`, or `error` (refuse before any I/O). It covers
+the source of `put`, the destination of `get_into`, and `generate_into_buffer`. New in Rust:
+`memory::UnalignedPolicy`, `memory::UnalignedBuffer`, `FileSystemConfig::unaligned_buffers` (code that builds that
+struct field by field must add it or use `..Default::default()`). It is about the caller's memory only: what s3dlio
+builds and puts itself (checkpoint manifests and markers, uploaded files, the S3 connector writers) starts on a page.
+
+### Changed — `direct://` range reads and the range engine copy nothing (#312)
+
+- The range engine reads each range straight into the result; before, every byte was copied once from a read buffer.
+  Its ranges are made whole pages. Only a last partial page is copied.
+- `get_range` returns the aligned buffer it read into, also on a store with a `buffer_pool`; before, it copied the
+  range out of a pooled buffer. The pool no longer serves these reads, so it no longer limits how many run at once
+  (32 with `FileSystemConfig::direct_io()`); it still limits reads larger than a pooled buffer. The memory of results
+  is the caller's; what is kept after they are dropped is bounded by the buffer reserve (above).
+- Every result of a `file://` or `direct://` read through this store starts on a page, buffered reads included. The
+  exception is a direct `get_range` at an offset that is not on a page: the result is a view into the pages that were
+  read, not a copy.
+
+### Changed — every buffer s3dlio allocates for data starts on a page (#312, first part)
+
+`direct://` (`O_DIRECT`) cannot use memory that does not start on a page, and copies it through a bounce buffer.
+Until now only the `direct://` reads gave page-aligned data.
+
+- Data that s3dlio returns or builds now starts on a page: generated data and objects (`generate_data()`,
+  `generate_npz_bytes()`, TFRecord, Parquet, ...), `get`, `get_range` and `get_many` on `file://` and `s3://`, `az://`
+  and `gs://`, the data loaders, `read_npz()`, checkpoint shards. A `direct://` PUT of generated data of whole pages
+  now uses no bounce buffer (before, every byte of it was copied through one). Memory allocated by others (Python
+  `bytes` and NumPy, HTTP library chunks) is unchanged, and is never copied just to align it.
+- An object smaller than a page now takes a whole one: 20,000 files of 100 bytes held in memory after `get_many()` take 106 MiB, before 31.
+- New: `s3dlio.aligned_buffer(size)`, `s3dlio.is_page_aligned(buffer)`, `s3dlio.PAGE_SIZE`; Rust
+  `memory::is_page_aligned` and `PageAligned<T>`.
+- `generate_into_buffer()` now writes straight into your buffer. It used to generate into a buffer of its own and copy,
+  holding twice the memory. A buffer that does not start on a page is filled and reported once per process.
+- Fewer copies: generated NPZ and TFRecord objects are generated inside the final object (a 64 MiB NPZ held 192 MiB
+  while it was made); `build_multi_npz` copies each array once, not twice; the compressing writers no longer copy
+  the encoder's output into a second buffer; the Arrow backend's writer no longer duplicates the whole object on close.
+- Rust: the `Vec`-returning generators (`generate_random_data`, `generate_controlled_data_streaming`,
+  `ObjectGen::fill_chunk`, `generate_npz_bytes_raw`) keep their signatures; a `Vec` cannot promise a page boundary, so
+  use the `Bytes` ones (`generate_controlled_data_alt`, `fill_chunk_bytes`, `generate_npz_object`).
+- Behaviour: `generate_data_with_config` no longer acts on `GeneratorConfig::numa_node`.
+
+### Changed (behavior change) — `direct://` never falls back to buffered I/O (#318)
+
+`direct://` asks for O_DIRECT, and s3dlio now does that or returns the error. Before, a failed O_DIRECT transfer (whole
+PUT, whole GET, `get_range`, the range-engine download, `get_into`) was redone through the page cache with at most a log
+line, and reported success.
+
+What a caller sees:
+
+- The error, with the OS error number underneath (`std::io::Error` in the error chain) and a message such as
+  `O_DIRECT write failed for /x/y: Invalid argument (os error 22)` (`{:#}` in Rust, the exception text in Python). This
+  holds for every cause: `EINVAL` and `EOPNOTSUPP` from a file system without O_DIRECT, and also `EIO`, `EACCES`,
+  `EROFS`, `ENOSPC`, `EDQUOT`. There is no option to retry buffered.
+- On a file system without O_DIRECT (ramfs, some network and FUSE file systems), every `direct://` transfer now fails.
+  Use `file://` there, or catch the error and switch in your program
+  (`ConfigurableFileSystemObjectStore::test_direct_io_support()` answers in advance). Tools and benchmarks that relied on
+  the fallback now get errors: their numbers there were buffered I/O.
+- A failed direct PUT is not cleaned up and can leave an empty or partial file (the file is created before the kernel
+  refuses O_DIRECT).
+- On platforms without O_DIRECT, `direct://` is `Unsupported` instead of buffered.
+- `direct_io_counters()` keeps `put_fallbacks` and `get_fallbacks`; they are always 0.
+- Unchanged: `direct_io == false`, the `min_io_size` opt-out, empty objects, and the bounce pool's own behaviour.
+
+The data loaders also give the whole cause in their errors now, with the OS error number.
+
+What the fallback had hidden now works with O_DIRECT:
+
+- A full disk is `ENOSPC`, also when the direct write comes back short off a page boundary: the write goes on from
+  the boundary before, and the kernel says why it stops.
+- `get_range` answers as on `file://` for an offset or length past the end of the file (up to `u64::MAX`), and a file
+  that shrinks while it is read is an error, not short data.
+- A read that ends off a page boundary at the end of a file is not repeated from there.
+- **Alignment is never below the system page size** (rounded up to a power of two): a configured
+  `FileSystemConfig::alignment` of 0 or 512 is raised to it. Every O_DIRECT read and write checks its buffer address,
+  length and file offset, and returns `InvalidInput` instead of sending a call that is not page aligned.
+- `test_direct_io_support()` probes with an aligned block and a uniquely named file (it used, truncated and removed
+  `.test_direct_io`).
+
+### Fixed — "random" data that compressed 60 to 1, and NPZ files that were all the same
+
+Three places made data with code of their own. All generated data now comes from dgen-data, and that code is gone.
+
+- **`s3-cli put`, Python `put()` and `put_async()` with their default settings, and `fill_controlled_data()`** repeated one block
+  of 4 KiB with at most 64 bytes changed in each: zstd reduced an object of 8 MiB to 1.7% of its size. Storage that compresses looked much
+  faster and larger than it is. The data now does not compress unless `compress_factor` asks for it.
+- **`generate_npz_bytes()`** made the same bytes in every call, so all files of one shape were identical, and storage that
+  deduplicates kept one of them. Every file now has data of its own.
+- **`put()`, `put_async()` and `s3-cli put` with more than one object** made one buffer and sent it to all of them. Each object now has data
+  of its own, made when its upload starts. So as many objects are in memory as uploads run at once (`max_in_flight`, `--jobs`): lower
+  that for very large objects.
+- `dedup_factor` counts in blocks of 1 MiB everywhere (`fill_controlled_data()`: 4 KiB before).
+- `data_gen_mode`, `data_gen_algorithm` and `chunk_size` are still accepted; they made no other data and now have no effect.
+- Removed: the constants `BASE_BLOCK`, `A_BASE_BLOCK`, `HALF_BLK` and `MOD_SIZE`, and the dependencies `rand_xoshiro` and `rand_pcg`.
+
+### Changed — dgen-data 0.4.2 makes the generated data
+
+- Generated data costs far less CPU, and many processes share the threads that are of use instead of each starting one for every
+  CPU. Calls below 32 MiB run on the calling thread. Set `DGEN_THREADS` for another number of threads; `threads=` with more than 1
+  and `S3DLIO_RT_THREADS` no longer have an effect on it (`threads=1` still means one).
+- **The same seed gives other bytes than before**, still the same in every run: the new generator is faster, and neighboring seeds no longer share data (`Generator(seed=...)`, `generate_controlled_data_alt`), and data with a compression
+  factor above 1 has another layout: every 4 KiB has the ratio.
+- **A streaming `Generator` in a forked process uses several threads again** (#297). It was limited to one if the parent had used a
+  generator too, because dgen-data's threads did not survive a fork; they are now started anew. Test:
+  `a_streaming_generator_works_in_a_fork_child_of_a_process_that_used_one` in `tests/fork_globals_297.rs` (RED before, GREEN after).
+
+### Fixed — `s3-cli list` could hang when the store logged a message (#319)
+
+`list` held the lock of standard output for the whole listing. Log messages go to standard output as well, so
+another thread that logged one waited for the listing, and the listing waited for that thread. The lock is
+now taken for each line. Contributed by @potatogim.
+
+### Fixed — the DLIO adapters failed on large objects of other schemes than `s3://` (#321)
+
+`s3dlio.integrations.dlio` sent every object from the multipart threshold on (32 MiB by default) to `MultipartUploadWriter`,
+which takes `s3://` only, so `file://`, `direct://`, `az://` and `gs://` failed with "URI must start with s3://". Those
+schemes now use `put_bytes`, whatever the size. New test: `python/tests/test_dlio_storage_non_s3_schemes.py`. Contributed by
+@potatogim.
+
+### Fixed — `async for` over the deprecated `s3dlio.PyS3AsyncDataLoader` always raised `TypeError` (#306)
+
+Its `__aiter__` returned a loader instead of an iterator. An unused Rust class of the same name, which Python could not reach, is
+gone. `create_async_loader()` remains the loader to use.
+
+### Fixed — NPZ files
+
+- An NPZ archive of 4 GiB or more got sizes cut to 32 bits, and nothing could read it. It is now an error before anything is made.
+- The array in an NPZ object of `put` and `s3-cli put` had one element, whatever the size of its data. Its shape is now the number of
+  bytes.
+
+### Tests
+
+- `tests/test_phase2_python_loader_parallelism.py` also runs under pytest, and `python/tests/test_zero_copy_core.py` no longer leaves
+  modules behind that are bound to its stand-in for `torch` (#305).
+- `host_form_store_creation_from_global_worker_does_not_deadlock` takes the lock of the tests that change environment variables: now and
+  then another test removed the credentials it had just set.
+- `test_16b_fork_while_another_thread_uses_the_oplog_never_deadlocks` no longer depends on how soon the main thread gets the GIL. On some
+  CI machines it took minutes and now and then passed its time limit, although nothing was stuck; now it takes a second.
+
+### Speed against 0.10.4
+
+One machine with two processors and an NVMe array (XFS), release builds, the order of the versions changed every round. GB/s, whole objects
+with `get()` on `direct://`:
+
+| Object size, reads at a time | 0.10.4 | 0.11.0 |
+|---|---|---|
+| 64 KiB, 64 | 2.6 | 2.6 |
+| 1 MiB, 1 | 1.8 | 3.3 |
+| 1 MiB, 64 | 5.6 | 27.9 |
+| 8 MiB, 64 | 9.4 | 109.5 |
+| 64 MiB, 8 | 12.1 | 110.4 |
+
+- `s3://` GET, range GET, `get_into`, PUT and multipart PUT, 64 KiB to 64 MiB, against one S3 server on the same machine: the same speed and CPU time.
+- `file://` from the page cache: the same up to 25 MiB; whole objects of 32 MiB about 5% slower, of 80 MiB about 13% slower.
+- Memory: a process that has read many `direct://` objects at once can keep more freed memory for reuse than before, as it
+  did for `file://` (64 reads of 4 MiB at a time: 0.8 GB, before 0.01 GB).
+
+### Validation
+
+- Rust, default features: 2137 passed, 0 failed, 60 ignored with the files on XFS; the library and direct I/O tests on ext4: 1175 passed, 0 failed.
+  `cargo fmt --check`, clippy (`--all-targets -D warnings`), `cargo check --features full-backends`.
+- Python 3.13, wheel from `build_pyo3.sh`, 16 test files at a time: 1724 passed, 1 failed; that one needs a quiet machine (another thread may wait 50 ms, it waited 53) and passes alone (6 of 6 runs).
+- System call trace of 28 test programs on XFS and ext4: 4,520 direct reads and writes, all with page-aligned address, length and offset.
+- S3 content compared byte for byte up to 70 MiB, also with `curl` as the other side, in both directions.
+- A process limited to 2 GiB by its control group drops its large buffers and can use the memory again.
+
 ## Version 0.10.4 — 2026-12-18 — Bug fixes and safeguards: `AWS_S3_ADDRESSING_STYLE` applies to every S3 request (#315); a recursive delete needs `--force` or a `*` (#227, behavior change); Python `create_direct_filesystem_writer` uses O_DIRECT (#311)
 
 ### Fixed — `AWS_S3_ADDRESSING_STYLE` now applies to every S3 request (#315)

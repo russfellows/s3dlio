@@ -31,7 +31,9 @@ pub mod dotenv; // `.env` handling: the one S3DLIO_LOAD_DOTENV switch (#243)
 pub mod download;
 pub mod fork_guard; // #297: fork-aware process-global state (ForkCell, Guarded, ForkStamp)
 
+mod buffer_reserve;
 pub mod memory;
+pub use memory::{is_page_aligned, NotPageAligned, PageAligned, PageSource};
 pub mod object_size_cache; // v0.9.10: Pre-stat size caching for benchmarking
 pub mod progress;
 // NOTE: sharded_client.rs and range_engine.rs (the S3-specific variant) were
@@ -213,13 +215,7 @@ pub mod reqwest_client; // Reqwest-based HTTP client for AWS SDK (h2c + connecti
 pub use s3_client::configure_for_concurrency;
 
 // ===== Legacy Re-exports for Backward Compatibility =====
-// DEPRECATED FUNCTIONS REMOVED - Use fill_controlled_data() or data_gen_alt instead
-// Old exports commented out to prevent accidental usage:
-// #[allow(deprecated)]
-// pub use data_gen::generate_controlled_data;  // REMOVED: Use fill_controlled_data instead
-// #[allow(deprecated)]
-// pub use data_gen::generate_controlled_data_prand;  // REMOVED: Use fill_controlled_data instead
-pub use data_gen::fill_controlled_data; // Fill-in-place (respects Rayon pool context)
+pub use data_gen::fill_controlled_data;
 
 // ===== Re-exports expected by tests/test_dataloader.rs at the crate root =====
 // Types:
@@ -230,7 +226,7 @@ pub use crate::data_loader::options::LoaderOptions;
 pub use crate::data_loader::dataset; // re-export the whole module as `s3dlio::dataset`
 
 // Common object store types (available for both backends)
-pub use object_store::{infer_scheme, ObjectMetadata, ObjectStore, Scheme};
+pub use object_store::{infer_scheme, ObjectMetadata, ObjectStore, Scheme, TransferReport};
 
 // Native backend specific exports
 #[cfg(feature = "native-backends")]
@@ -283,6 +279,8 @@ mod python_api;
 
 // The ONE crate-wide guard for unit tests that touch process environment
 // variables (issue #216).
+#[cfg(all(test, unix))]
+mod direct_fault;
 #[cfg(test)]
 mod test_env;
 

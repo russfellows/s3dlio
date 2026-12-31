@@ -642,8 +642,18 @@ def torch_stub(monkeypatch):
         monkeypatch.setitem(sys.modules, "torch", fake)
         monkeypatch.setitem(sys.modules, "torch.utils", utils)
         monkeypatch.setitem(sys.modules, "torch.utils.data", data)
-        for name in ("s3dlio.torch", "s3dlio.compat.s3torchconnector"):
+        bound_to_torch = ("s3dlio.torch", "s3dlio.compat.s3torchconnector")
+        for name in bound_to_torch:
             monkeypatch.delitem(sys.modules, name, raising=False)
+        yield
+        # Imported during the test, these are bound to the stand-in: later tests must import them anew (#305).
+        for name in bound_to_torch:
+            sys.modules.pop(name, None)
+            package, _, attribute = name.rpartition(".")
+            if hasattr(sys.modules.get(package), attribute):
+                delattr(sys.modules[package], attribute)
+    else:
+        yield
 
 
 def test_compat_checkpoint_writer_does_not_copy_on_close(torch_stub, monkeypatch):

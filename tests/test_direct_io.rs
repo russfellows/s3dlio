@@ -8,23 +8,27 @@ use s3dlio::file_store_direct::{ConfigurableFileSystemObjectStore, FileSystemCon
 use s3dlio::object_store::ObjectStore;
 use tempfile::TempDir;
 
-/// Test basic O_DIRECT operations with automatic fallback detection
+#[cfg(unix)]
+#[path = "common/odirect.rs"]
+mod odirect;
+
+/// A scratch directory for a store that does O_DIRECT: nothing falls back to buffered I/O
+/// (#318), so a filesystem without O_DIRECT is a reported skip.
+macro_rules! direct_dir {
+    () => {
+        match odirect::odirect_scratch_dir("test-direct-io-") {
+            Some(dir) => dir,
+            None => return Ok(()),
+        }
+    };
+}
+
+/// Test basic O_DIRECT operations
 #[tokio::test]
 async fn test_direct_io_basic_operations() -> Result<()> {
-    let temp_dir = TempDir::new()?;
+    let temp_dir = direct_dir!();
     let base_path = temp_dir.path();
 
-    // First test if O_DIRECT is supported on this filesystem
-    let supports_direct_io =
-        ConfigurableFileSystemObjectStore::test_direct_io_support(base_path).await;
-
-    if supports_direct_io {
-        println!("O_DIRECT is supported on this filesystem, testing with direct I/O");
-    } else {
-        println!("O_DIRECT not supported on this filesystem, testing fallback behavior");
-    }
-
-    // Test with direct I/O enabled (will fall back to regular I/O if O_DIRECT not supported)
     let config = FileSystemConfig::direct_io();
     let store = ConfigurableFileSystemObjectStore::new(config);
 
@@ -62,7 +66,7 @@ async fn test_direct_io_basic_operations() -> Result<()> {
 /// Test high-performance configuration with large multipart operations
 #[tokio::test]
 async fn test_high_performance_config() -> Result<()> {
-    let temp_dir = TempDir::new()?;
+    let temp_dir = direct_dir!();
     let base_path = temp_dir.path().to_str().unwrap();
 
     // Test with high-performance configuration
@@ -87,13 +91,13 @@ async fn test_high_performance_config() -> Result<()> {
     Ok(())
 }
 
-/// Test that the fallback mechanism works correctly when O_DIRECT is not supported
+/// Test a store with direct I/O switched off
 #[tokio::test]
-async fn test_fallback_to_normal_io() -> Result<()> {
+async fn test_buffered_mode() -> Result<()> {
     let temp_dir = TempDir::new()?;
     let base_path = temp_dir.path().to_str().unwrap();
 
-    // Test with direct I/O disabled (fallback to normal I/O)
+    // Test with direct I/O disabled
     let config = FileSystemConfig::default(); // direct_io: false
     let store = ConfigurableFileSystemObjectStore::new(config);
 
@@ -115,7 +119,7 @@ async fn test_fallback_to_normal_io() -> Result<()> {
 
 #[tokio::test]
 async fn test_large_file_with_direct_io() -> Result<()> {
-    let temp_dir = TempDir::new()?;
+    let temp_dir = direct_dir!();
     let base_path = temp_dir.path().to_str().unwrap();
 
     let store = ConfigurableFileSystemObjectStore::with_direct_io();
@@ -156,11 +160,11 @@ async fn test_large_file_with_direct_io() -> Result<()> {
 #[cfg(unix)]
 #[tokio::test]
 async fn test_alignment_handling() -> Result<()> {
-    let temp_dir = TempDir::new()?;
+    let temp_dir = direct_dir!();
     let base_path = temp_dir.path().to_str().unwrap();
 
     let mut config = FileSystemConfig::direct_io();
-    config.alignment = 512; // Test with 512-byte alignment
+    config.alignment = 512; // below a page: raised to the page size
     let store = ConfigurableFileSystemObjectStore::new(config);
 
     let test_uri = format!("file://{}/test_alignment.dat", base_path);
@@ -251,33 +255,36 @@ async fn test_regular_filesystem_baseline() -> Result<()> {
     Ok(())
 }
 
+/// A refusal by the OS is returned: nothing is retried with buffered I/O (#318).
+#[cfg(unix)]
 #[tokio::test]
-async fn test_direct_io_graceful_fallback() -> Result<()> {
-    let temp_dir = TempDir::new()?;
-    let base_path = temp_dir.path().to_str().unwrap();
+async fn test_direct_io_returns_the_os_error() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let temp_dir = direct_dir!();
+    let path = temp_dir.path().join("read_only.dat");
+    std::fs::write(&path, b"original")?;
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o400))?;
+    if std::fs::OpenOptions::new().write(true).open(&path).is_ok() {
+        odirect::skip("running as root: permissions refuse nothing");
+        return Ok(());
+    }
+    let store = ConfigurableFileSystemObjectStore::new(FileSystemConfig::direct_io());
+    let uri = format!("direct://{}", path.display());
 
-    // Test with direct I/O enabled (should fall back gracefully on unsupported filesystems)
-    let config = FileSystemConfig::direct_io();
-    let store = ConfigurableFileSystemObjectStore::new(config);
-
-    let test_uri = format!("file://{}/test_fallback.dat", base_path);
-    let test_data = b"Hello, graceful fallback filesystem test!";
-
-    // All operations should work via fallback when O_DIRECT isn't supported
-    store
-        .put(&test_uri, bytes::Bytes::from(test_data.as_ref()))
-        .await?;
-    let retrieved_data = store.get(&test_uri).await?;
-    assert_eq!(retrieved_data.as_ref(), test_data);
-
-    // Range operations should also work via fallback
-    let range_data = store.get_range(&test_uri, 7, Some(8)).await?;
-    assert_eq!(range_data.as_ref(), b"graceful");
-
-    // Clean up
-    store.delete(&test_uri).await?;
-
-    println!("Direct I/O graceful fallback: OK");
+    let err = store
+        .put(&uri, bytes::Bytes::from_static(b"replacement"))
+        .await
+        .expect_err("the file is read only");
+    let io = err
+        .chain()
+        .find_map(|e| e.downcast_ref::<std::io::Error>())
+        .expect("the OS error is kept");
+    assert_eq!(io.raw_os_error(), Some(libc::EACCES));
+    assert!(
+        format!("{err:#}").starts_with(&format!("O_DIRECT write failed for {}", path.display())),
+        "{err:#}"
+    );
+    assert_eq!(std::fs::read(&path)?, b"original");
 
     Ok(())
 }
@@ -287,7 +294,7 @@ async fn test_direct_io_graceful_fallback() -> Result<()> {
 async fn test_factory_functions() -> Result<()> {
     use s3dlio::object_store::{direct_io_store_for_uri, high_performance_store_for_uri};
 
-    let temp_dir = TempDir::new()?;
+    let temp_dir = direct_dir!();
     let base_path = temp_dir.path().to_str().unwrap();
     let test_uri = format!("file://{}/factory_test.dat", base_path);
 
@@ -315,5 +322,45 @@ async fn test_factory_functions() -> Result<()> {
 
     println!("Factory functions: OK");
 
+    Ok(())
+}
+
+/// Opt-in: a really full disk gives ENOSPC. `S3DLIO_TEST_FULL_DIR` names a writable directory on
+/// a small filesystem that does O_DIRECT, for example without root
+/// `unshare -Urm sh -c 'mkdir -p /tmp/full && mount -t tmpfs -o size=1m tmpfs /tmp/full &&
+/// S3DLIO_TEST_FULL_DIR=/tmp/full cargo test --test test_direct_io full_disk'`.
+#[cfg(unix)]
+#[tokio::test]
+async fn test_full_disk_is_enospc() -> Result<()> {
+    let Some(dir) = std::env::var_os("S3DLIO_TEST_FULL_DIR") else {
+        eprintln!("SKIPPED: set S3DLIO_TEST_FULL_DIR to a directory on a small filesystem");
+        return Ok(());
+    };
+    let dir = std::path::PathBuf::from(dir);
+    let store = ConfigurableFileSystemObjectStore::new(FileSystemConfig::direct_io());
+    let data = bytes::Bytes::from(vec![7u8; 8 * 1024 * 1024 + 5]);
+    let errno = |err: &anyhow::Error| {
+        err.chain()
+            .find_map(|e| e.downcast_ref::<std::io::Error>())
+            .and_then(std::io::Error::raw_os_error)
+    };
+
+    let path = dir.join("put.bin");
+    let uri = format!("direct://{}", path.display());
+    let err = store.put(&uri, data.slice(1..)).await.expect_err("too big");
+    assert_eq!(errno(&err), Some(libc::ENOSPC), "{err:#}");
+    std::fs::remove_file(&path)?;
+
+    let path = dir.join("stream.bin");
+    let mut writer = store
+        .get_writer(&format!("direct://{}", path.display()))
+        .await?;
+    let mut written = writer.write_chunk(&data).await;
+    if written.is_ok() {
+        written = writer.finalize().await;
+    }
+    let err = written.expect_err("too big");
+    assert_eq!(errno(&err), Some(libc::ENOSPC), "{err:#}");
+    std::fs::remove_file(&path)?;
     Ok(())
 }

@@ -4,6 +4,8 @@
 // SPDX-FileCopyrightText: 2025 Russ Fellows <russ.fellows@gmail.com>
 
 use crate::checksum::Crc32c;
+use crate::memory::PageVec;
+use crate::object_store::WriteBuffer;
 use anyhow::{bail, Context, Result};
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -680,7 +682,7 @@ struct ArrowWriter {
     path: Path,
 
     // buffer for collecting data
-    buffer: Vec<u8>,
+    buffer: WriteBuffer,
 
     // metrics & integrity
     hasher: Crc32c,
@@ -689,7 +691,7 @@ struct ArrowWriter {
 
     // compression
     compression: CompressionConfig,
-    compressor: Option<zstd::Encoder<'static, Vec<u8>>>,
+    compressor: Option<zstd::Encoder<'static, PageVec>>,
 
     // finalized flag
     finalized: bool,
@@ -719,7 +721,7 @@ impl ArrowWriter {
         let compressor = match compression {
             CompressionConfig::None => None,
             CompressionConfig::Zstd { level } => {
-                let mut enc = zstd::Encoder::new(Vec::new(), level)?;
+                let mut enc = zstd::Encoder::new(PageVec::new(), level)?;
                 enc.include_checksum(false)?; // we compute our own CRC
                 Some(enc)
             }
@@ -728,7 +730,7 @@ impl ArrowWriter {
         Ok(Box::new(Self {
             store,
             path: final_path,
-            buffer: Vec::new(),
+            buffer: WriteBuffer::default(),
             hasher: Crc32c::new(),
             bytes_written: 0,
             compressed_bytes: 0,
@@ -757,7 +759,7 @@ impl S3DlioObjectWriter for ArrowWriter {
             // Note: zstd accumulates data internally, we get output in finalize()
         } else {
             // No compression: append directly to buffer
-            self.buffer.extend_from_slice(chunk);
+            self.buffer.append(chunk)?;
             self.compressed_bytes += chunk.len() as u64;
         }
 
@@ -776,13 +778,12 @@ impl S3DlioObjectWriter for ArrowWriter {
 
         // Finish compression if enabled
         if let Some(compressor) = self.compressor.take() {
-            let final_compressed = compressor.finish()?;
-            self.buffer.extend_from_slice(&final_compressed);
-            self.compressed_bytes = final_compressed.len() as u64; // Set total compressed size
+            self.buffer = WriteBuffer::Own(compressor.finish()?);
+            self.compressed_bytes = self.buffer.len() as u64; // Set total compressed size
         }
 
         // Put the entire buffer to the store
-        let payload = PutPayload::from(Bytes::from(self.buffer.clone()));
+        let payload = PutPayload::from(self.buffer.take_bytes());
         self.store.put(&self.path, payload).await?;
 
         Ok(())
@@ -1786,5 +1787,39 @@ mod tests {
             remaining(&store.inner).await,
             vec!["other".to_string(), "p".to_string()]
         );
+    }
+}
+
+#[cfg(test)]
+mod zero_copy_finalize_tests_312 {
+    use super::*;
+
+    /// RULE #1: what `finalize` puts is the writer's buffer, not a duplicate of it.
+    #[tokio::test]
+    async fn finalize_hands_over_the_buffer() {
+        let store: Arc<dyn AosObjectStore> = Arc::new(aos::memory::InMemory::new());
+        let mut writer = Box::new(ArrowWriter {
+            store: store.clone(),
+            path: Path::from("o"),
+            buffer: Default::default(),
+            hasher: Crc32c::new(),
+            bytes_written: 0,
+            compressed_bytes: 0,
+            compression: CompressionConfig::None,
+            compressor: None,
+            finalized: false,
+        });
+        writer.write_chunk(&vec![5u8; 1 << 20]).await.unwrap();
+        let held = writer.buffer.as_ptr();
+        writer.finalize().await.unwrap();
+        let stored = store
+            .get(&Path::from("o"))
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap();
+        assert_eq!(stored.len(), 1 << 20);
+        assert_eq!(stored.as_ptr(), held, "the object was duplicated");
     }
 }
