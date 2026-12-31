@@ -2,6 +2,29 @@
 
 ## Unreleased
 
+### Changed — every buffer s3dlio allocates for data starts on a page (#312, first part)
+
+`direct://` (`O_DIRECT`) cannot use memory that does not start on a page, and copies it through a bounce buffer.
+Until now only the `direct://` reads gave page-aligned data.
+
+- Data that s3dlio returns or builds now starts on a page: generated data and objects (`generate_data()`,
+  `generate_npz_bytes()`, TFRecord, Parquet, ...), `get`, `get_range` and `get_many` on `file://` and `s3://`, `az://`
+  and `gs://`, the data loaders, `read_npz()`, checkpoint shards. A `direct://` PUT of generated data of whole pages
+  now uses no bounce buffer (before, every byte of it was copied through one). Memory allocated by others (Python
+  `bytes` and NumPy, HTTP library chunks) is unchanged, and is never copied just to align it.
+- New: `s3dlio.aligned_buffer(size)`, `s3dlio.is_page_aligned(buffer)`, `s3dlio.PAGE_SIZE`; Rust
+  `memory::is_page_aligned` and `PageAligned<T>`.
+- `generate_into_buffer()` now writes straight into your buffer. It used to generate into a buffer of its own and copy,
+  holding twice the memory. A buffer that does not start on a page is filled and reported once per process.
+- Fewer copies: generated NPZ and TFRecord objects are generated inside the final object (a 64 MiB NPZ held 192 MiB
+  while it was made); `build_multi_npz` copies each array once, not twice; the compressing writers no longer copy
+  the encoder's output into a second buffer; the Arrow backend's writer no longer duplicates the whole object on close.
+- Rust: the `Vec`-returning generators (`generate_random_data`, `generate_controlled_data_streaming`,
+  `ObjectGen::fill_chunk`, `generate_npz_bytes_raw`) keep their signatures; a `Vec` cannot promise a page boundary, so
+  use the `Bytes` ones (`generate_controlled_data_alt`, `fill_chunk_bytes`, `generate_npz_object`).
+- Behaviour: `generate_data_with_config` no longer acts on `GeneratorConfig::numa_node`.
+
+
 ### Fixed — "random" data that compressed 60 to 1, and NPZ files that were all the same
 
 Three places made data with code of their own. All generated data now comes from dgen-data, and that code is gone.

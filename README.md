@@ -571,6 +571,7 @@ for t in threads: t.join()
 | High concurrency PUT (≥ 32 workers) | **`XorStream`** — no Rayon scheduling |
 | Medium objects 1–32 MiB | **`XorStream`** — no per-call allocation |
 | Controllable compress/dedup ratios | `generate_data()` / `Generator` |
+| Page-aligned buffers for `direct://` without copies | `aligned_buffer()` / `is_page_aligned()` ([guide](docs/PYTHON_API_GUIDE.md#page-aligned-buffers)) |
 | Very large objects (≥ 256 MiB) | `Generator.fill_chunk()` |
 
 
