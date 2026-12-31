@@ -31,6 +31,7 @@ pub mod dotenv; // `.env` handling: the one S3DLIO_LOAD_DOTENV switch (#243)
 pub mod download;
 pub mod fork_guard; // #297: fork-aware process-global state (ForkCell, Guarded, ForkStamp)
 
+mod buffer_reserve;
 pub mod memory;
 pub use memory::{is_page_aligned, NotPageAligned, PageAligned, PageSource};
 pub mod object_size_cache; // v0.9.10: Pre-stat size caching for benchmarking

@@ -778,6 +778,12 @@ the op-log.
 
 ## Zero-Copy Data Flow
 
+### Recycled buffers
+
+The memory behind a large result (a `BytesView` from `get`, generated data) is reused for later ones once you drop it,
+so that it need not be faulted in again. Up to 1 GiB, or 1/32 of the memory if less, is kept idle;
+`S3DLIO_BUFFER_RESERVE_MB` changes that, 0 turns it off. See `Environment_Variables.md`.
+
 ### Page-aligned buffers
 
 `direct://` (`O_DIRECT`) can only transfer memory that starts on a page (`s3dlio.PAGE_SIZE`, 4096 on most

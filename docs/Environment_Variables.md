@@ -222,6 +222,21 @@ S3DLIO_H2C=1 S3DLIO_H2_ADAPTIVE_WINDOW=0 \
 | `S3DLIO_EXPORT_QUIESCE_TIMEOUT_SECS` | `30` | How long `put_bytes` waits, after the store finished, for every native reader of the caller's buffer to let go before it gives up and raises `s3dlio.ExportStillReferencedError` (the buffer then stays pinned: do not reuse it). The awaitable of `put_bytes_async(borrow=True)` never completes while a reader remains: at every missed deadline it emits a `RuntimeWarning`, counts it (`_put_export_stats()["quiesce_timeouts"]`) and keeps waiting. Since v0.10.0 the same period applies to `get_into_async` (the caller's destination buffer) and `head_async`: their awaitables never complete while a native writer or request of the call remains, and warn and count at every missed deadline in the same way. Also, since v0.10.0 (stage G): the blocking `put_many`, the checkpoint save calls (`save_checkpoint`, `save_distributed_shard`, `PyCheckpointStore.save`, `PyCheckpointWriter.save_distributed_shard`, `PyCheckpointStream.write_chunk`) and `MultipartUploadWriter.close()` / `abort()` / `__exit__` wait this long for every native reader of your buffers to let go and then raise `s3dlio.ExportStillReferencedError` (the buffers stay pinned); the awaitables of `put_many_async` and the `MultiEndpointStore` writes never complete while a reader remains, as for `put_bytes_async`. Fractions allowed (minimum 0.001); unusable values select the default. The blocking wait is not interruptible by signals. |
 | `S3DLIO_UNSIGNED_PAYLOAD` | `false` | `1`/`true`/`yes`/`on`/`enable` = send `x-amz-content-sha256: UNSIGNED-PAYLOAD` instead of hashing every S3 PUT body with SHA-256. Removes a data-integrity check: use only against trusted, internal endpoints. It also changes `MultipartUploadWriter.write()`: the size from which a write is borrowed (not copied) is 2 KiB for an unsigned upload and the part size for a signed one, and an unsigned part that spans two writes is sent without a gather copy (v0.10.0). |
 
+### Recycled buffers (the buffer reserve)
+
+A new buffer of several MiB costs a page fault for every page of it, more than reading into it. So buffers of 256 KiB
+to 64 MiB (read results, generated data) are kept when dropped and given to the next buffer of a near size (at most a
+quarter larger). It is per process and never blocks: an empty or busy reserve means an ordinary allocation, so results
+you keep are yours for as long as you like. A small slice kept of a large result still keeps all of that buffer alive.
+A recycled buffer's old content is never readable. Memory in use is what you hold; memory kept idle is at most the
+bound below, and what has been idle for 10 s is freed at the next buffer operation (a process that does nothing more
+keeps it). The `direct://` bounce pool and `BufferPool` have buffers of their own and do not use the reserve. Rust:
+`memory::buffer_reserve_stats()`.
+
+| Variable | Default | Description |
+|---|---|---|
+| `S3DLIO_BUFFER_RESERVE_MB` | the smaller of `1024` and 1/32 of the machine's (or control group's) memory | MiB of dropped buffers kept for reuse. `0` turns recycling (and the huge-page request of the reserve) off. Read once, at first use. |
+
 ### Direct I/O (`direct://`) shared bounce-buffer pool
 
 O_DIRECT needs page-aligned memory. A `direct://` PUT whose source address is already page-aligned (pinned

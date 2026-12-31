@@ -9,10 +9,33 @@ use std::alloc::{alloc, alloc_zeroed, dealloc, Layout};
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
+use std::time::Instant;
 use tokio::sync::{mpsc, Semaphore};
+
+/// What the reserve that [`AlignedBuf`] recycles its memory through holds. More may be added.
+#[derive(Debug, Clone, Copy, Default)]
+#[non_exhaustive]
+pub struct BufferReserveStats {
+    /// Bytes kept, waiting to be used again.
+    pub idle_bytes: usize,
+    /// The most that are kept; 0: the reserve is off (`S3DLIO_BUFFER_RESERVE_MB`).
+    pub limit_bytes: usize,
+    /// Buffers served from the reserve since the process started.
+    pub reused: u64,
+}
+
+/// The state of the buffer reserve.
+pub fn buffer_reserve_stats() -> BufferReserveStats {
+    BufferReserveStats {
+        idle_bytes: RESERVE.idle_bytes(),
+        limit_bytes: limit_bytes(),
+        reused: RESERVE.reused(),
+    }
+}
 
 // Import global runtime handle so BufferPool pre-allocation uses the same
 // dedicated s3dlio runtime as all other async operations (S3, file://, direct://).
+use crate::buffer_reserve::{self, limit_bytes, Class, RESERVE};
 use crate::constants::{DEFAULT_PAGE_SIZE, HUGE_PAGE_BYTES, HUGE_PAGE_MIN_BYTES};
 use crate::s3_client::global_rt_handle;
 
@@ -23,6 +46,12 @@ use crate::s3_client::global_rt_handle;
 /// for memory-only operations.
 ///
 /// Deliberately NOT `Clone`: a derived clone would copy the pointer and free it twice.
+///
+/// # Where the memory comes from
+/// Buffers of 256 KiB to 64 MiB are served from a process-wide reserve of dropped buffers where
+/// it has one, and go back to it when dropped (see `S3DLIO_BUFFER_RESERVE_MB`). Such a buffer
+/// may hold more memory than `len` (at most a quarter more). A slice kept of a large buffer
+/// keeps all of it alive, as it always did.
 ///
 /// # Initialisation
 /// [`AlignedBuf::new`] does not touch the memory (so a 1 GiB buffer costs nothing until it is
@@ -36,8 +65,14 @@ use crate::s3_client::global_rt_handle;
 pub struct AlignedBuf {
     ptr: NonNull<u8>,
     len: usize,
+    /// What was allocated.
     layout: Layout,
-    /// Set once every byte is initialised (zero-filled or declared written).
+    /// The alignment that was asked for; the allocation's may be larger.
+    align: usize,
+    /// Set when the allocation is one of the reserve's, to go back there.
+    class: Option<Class>,
+    /// Set once every byte is initialised (zero-filled or declared written). A recycled
+    /// allocation starts unset: it holds the last owner's bytes.
     init: OnceLock<()>,
 }
 
@@ -56,6 +91,37 @@ impl AlignedBuf {
     /// * `align` - Alignment requirement (typically 4096 for O_DIRECT)
     pub fn new(len: usize, align: usize) -> Result<Self, AlignedAllocError> {
         let err = AlignedAllocError { len, align };
+        // Refuses a bad alignment or size, whatever serves the request.
+        Layout::from_size_align(len, align).map_err(|_| err)?;
+        match Class::of(len).filter(|c| align <= c.align() && c.bytes <= limit_bytes()) {
+            Some(class) => {
+                let ptr = RESERVE
+                    .take(class, Instant::now())
+                    .or_else(|| buffer_reserve::allocate(class, len));
+                let Some(ptr) = ptr else {
+                    return Self::new_fresh(len, align);
+                };
+                Ok(Self {
+                    ptr,
+                    len,
+                    // SAFETY: a class's size and alignment are a valid layout.
+                    layout: unsafe {
+                        Layout::from_size_align_unchecked(class.bytes, class.align())
+                    },
+                    align,
+                    class: Some(class),
+                    init: OnceLock::new(),
+                })
+            }
+            None => Self::new_fresh(len, align),
+        }
+    }
+
+    /// [`new`](Self::new) past the reserve: memory that no one has used, not rounded up, and
+    /// freed on drop. For buffers that live as long as a pool, and those to be bound to a NUMA
+    /// node by their first touch.
+    pub(crate) fn new_fresh(len: usize, align: usize) -> Result<Self, AlignedAllocError> {
+        let err = AlignedAllocError { len, align };
         let layout = Layout::from_size_align(len, align).map_err(|_| err)?;
         if len == 0 {
             // `alloc` with a zero-size layout is undefined behaviour: own nothing.
@@ -64,6 +130,8 @@ impl AlignedBuf {
                 ptr,
                 len,
                 layout,
+                align,
+                class: None,
                 init: OnceLock::from(()),
             });
         }
@@ -74,6 +142,8 @@ impl AlignedBuf {
             ptr,
             len,
             layout,
+            align,
+            class: None,
             init: OnceLock::new(),
         })
     }
@@ -86,6 +156,8 @@ impl AlignedBuf {
             ptr,
             len: 0,
             layout: Layout::from_size_align(0, align).unwrap_or(Layout::new::<()>()),
+            align,
+            class: None,
             init: OnceLock::from(()),
         }
     }
@@ -103,6 +175,8 @@ impl AlignedBuf {
             ptr,
             len,
             layout,
+            align,
+            class: None,
             init: OnceLock::from(()),
         })
     }
@@ -149,7 +223,7 @@ impl AlignedBuf {
 
     /// Get the buffer alignment
     pub fn align(&self) -> usize {
-        self.layout.align()
+        self.align
     }
 
     /// Get raw pointer (for advanced use cases)
@@ -165,8 +239,13 @@ impl AlignedBuf {
 
 impl Drop for AlignedBuf {
     fn drop(&mut self) {
+        if let Some(class) = self.class {
+            if RESERVE.give(class, self.ptr, limit_bytes(), Instant::now()) {
+                return;
+            }
+        }
         if self.layout.size() != 0 {
-            // SAFETY: allocated in `new` with exactly this layout.
+            // SAFETY: allocated with exactly this layout.
             unsafe {
                 dealloc(self.ptr.as_ptr(), self.layout);
             }
@@ -283,7 +362,7 @@ impl BufferPool {
         let pool_clone = pool.clone();
         global_rt_handle().spawn(async move {
             for _ in 0..capacity {
-                let Ok(buf) = AlignedBuf::new(buf_len, align) else {
+                let Ok(buf) = AlignedBuf::new_fresh(buf_len, align) else {
                     break; // out of memory: `take()` reports it to the caller that needs a buffer
                 };
                 if pool_clone.tx.send(buf).await.is_err() {
@@ -321,7 +400,7 @@ impl BufferPool {
         let buf = match idle {
             Some(buf) => buf,
             // Pool is temporarily empty, allocate a new one
-            None => AlignedBuf::new(self.buf_len, self.align)?,
+            None => AlignedBuf::new_fresh(self.buf_len, self.align)?,
         };
         Ok(PooledBuf {
             buf: std::mem::ManuallyDrop::new(buf),
@@ -1039,7 +1118,7 @@ unsafe impl zstd::zstd_safe::WriteBuf for PageVec {
 
 /// Ask for huge pages for the whole ones inside `ptr..ptr + len`: a large new buffer costs a
 /// page fault for every page of it.
-fn advise_huge_pages(ptr: *mut u8, len: usize) {
+pub(crate) fn advise_huge_pages(ptr: *mut u8, len: usize) {
     #[cfg(target_os = "linux")]
     {
         let before = ptr.align_offset(HUGE_PAGE_BYTES);

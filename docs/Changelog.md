@@ -5,6 +5,16 @@
 **Read this before you update.** `direct://` no longer falls back to buffered I/O. The same seed gives other data than before. `put()` makes data
 for every object, so it needs memory for `max_in_flight` objects. A few public Rust constants of the old data generators are gone.
 
+### Changed — large buffers are recycled
+
+Reading several MiB into freshly allocated memory spends more time on page faults than on the read. Buffers of 256 KiB
+to 64 MiB are now kept when dropped and given to the next buffer of a near size: results of `get` and `get_range`,
+whole-file reads, generated data. Nothing waits for one, and holding results for as long as you like costs nobody
+else. At most 1 GiB, or 1/32 of the memory if that is less, is kept idle, and memory idle for 10 s is freed at the
+next buffer operation. `S3DLIO_BUFFER_RESERVE_MB` sets the bound; 0 turns recycling off. Buffers of 2 MiB and more ask
+for huge pages. A process therefore holds up to that much more memory than before. New in Rust:
+`memory::buffer_reserve_stats()`.
+
 ### Added — a `direct://` transfer says whether unaligned memory cost a copy
 
 `ObjectStore::put_with_report` (a default method: stores that do not report say "unknown"), the `TransferReport` it
@@ -23,8 +33,9 @@ struct field by field must add it or use `..Default::default()`).
 - The range engine reads each range straight into the result; before, every byte was copied once from a read buffer.
   Its ranges are made whole pages. Only a last partial page is copied.
 - `get_range` returns the aligned buffer it read into, also on a store with a `buffer_pool`; before, it copied the
-  range out of a pooled buffer. The pool no longer serves these reads (it still bounds reads larger than a pooled
-  buffer).
+  range out of a pooled buffer. The pool no longer serves these reads, so it no longer limits how many run at once
+  (32 with `FileSystemConfig::direct_io()`); it still limits reads larger than a pooled buffer. The memory of results
+  is the caller's; what is kept after they are dropped is bounded by the buffer reserve (above).
 - Every result of `file://` and `direct://` reads through this store starts on a page, buffered reads included.
 
 ### Changed — every buffer s3dlio allocates for data starts on a page (#312, first part)
