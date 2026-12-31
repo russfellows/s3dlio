@@ -25,6 +25,11 @@ which takes `s3://` only, so `file://`, `direct://`, `az://` and `gs://` failed 
 schemes now use `put_bytes`, whatever the size. New test: `python/tests/test_dlio_storage_non_s3_schemes.py`. Contributed by
 @potatogim.
 
+### Fixed — `async for` over the deprecated `s3dlio.PyS3AsyncDataLoader` always raised `TypeError` (#306)
+
+Its `__aiter__` returned a loader instead of an iterator. An unused Rust class of the same name, which Python could not reach, is
+gone. `create_async_loader()` remains the loader to use.
+
 ## Version 0.10.4 — 2026-12-18 — Bug fixes and safeguards: `AWS_S3_ADDRESSING_STYLE` applies to every S3 request (#315); a recursive delete needs `--force` or a `*` (#227, behavior change); Python `create_direct_filesystem_writer` uses O_DIRECT (#311)
 
 ### Fixed — `AWS_S3_ADDRESSING_STYLE` now applies to every S3 request (#315)

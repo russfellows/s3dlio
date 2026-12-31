@@ -959,67 +959,6 @@ impl PyBytesAsyncDataLoaderIter {
     }
 }
 
-// async loader over S3BytesDataset
-#[pyclass]
-#[allow(clippy::type_complexity)]
-pub struct PyS3AsyncDataLoader {
-    rx: Arc<Mutex<mpsc::Receiver<Result<Vec<Bytes>, DatasetError>>>>,
-    stamp: crate::fork_guard::ForkStamp,
-}
-
-// AsyncDataLoader function
-#[pymethods]
-impl PyS3AsyncDataLoader {
-    #[new]
-    #[pyo3(signature = (uri, opts=None))]
-    fn new(uri: &str, opts: Option<Bound<'_, PyDict>>) -> PyResult<Self> {
-        // Parse options once, and apply safe defaults for range mode tuning.
-        let o = opts_from_dict(opts)
-            .part_size(8 * 1024 * 1024)
-            .max_inflight_parts(4);
-
-        // Build the dataset with the SAME options (reader_mode, part_size, etc.)
-        let ds = S3BytesDataset::from_prefix_with_opts(uri, &o).map_err(py_err)?;
-
-        // Use the SAME options for DataLoader and for channel capacity.
-        let (tx, rx) = mpsc::channel::<Result<Vec<Bytes>, DatasetError>>(o.prefetch.max(1));
-
-        crate::s3_client::pyo3_runtime().spawn(async move {
-            let loader = DataLoader::new(ds, o);
-            let mut stream = loader.stream();
-            while let Some(batch) = stream.next().await {
-                if tx.send(batch).await.is_err() {
-                    break;
-                }
-            }
-        });
-
-        Ok(Self {
-            rx: Arc::new(Mutex::new(rx)),
-            stamp: crate::fork_guard::ForkStamp::new(),
-        })
-    }
-
-    fn __aiter__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
-        slf
-    }
-
-    fn __anext__<'py>(&self, py: Python<'py>) -> PyResult<Py<PyAny>> {
-        self.stamp.check()?;
-        let rx = self.rx.clone();
-        let bound_result = future_into_py(py, async move {
-            let mut guard = rx.lock().await;
-            match guard.recv().await {
-                // A list of PyBytesView (zero-copy), built inside the exit-safe delivery (issue #302).
-                Some(Ok(batch)) => Ok(batch.into_iter().map(PyBytesView::new).collect::<Vec<_>>()),
-                Some(Err(e)) => Err(py_err(e)),
-                None => Err(PyStopAsyncIteration::new_err("end of stream")),
-            }
-        })?;
-        Ok(bound_result.unbind())
-    }
-}
-
 // ---------------------------------------------------------------------------
 // NPZ reader
 // ---------------------------------------------------------------------------
@@ -3412,10 +3351,15 @@ impl PyS3AsyncDataLoaderCompat {
         })
     }
 
-    fn __aiter__(&self) -> PyResult<PyBytesAsyncDataLoader> {
+    /// A new iterator for every loop, as `create_async_loader()` gives.
+    fn __aiter__(&self, py: Python<'_>) -> PyResult<Py<PyBytesAsyncDataLoaderIter>> {
         // Show deprecation warning but still work for compatibility
         eprintln!("Warning: PyS3AsyncDataLoader is deprecated. Use create_async_loader() instead: loader = s3dlio.create_async_loader(uri, opts)");
-        Ok(self.inner.clone())
+        PyBytesAsyncDataLoaderIter::spawn_stream(
+            py,
+            self.inner.dataset.clone(),
+            self.inner.opts.clone(),
+        )
     }
 }
 
@@ -4142,11 +4086,6 @@ mod optional_opts_constructor_tests {
         Python::attach(|py| {
             assert_opts_optional(py, "PyS3Dataset", py.get_type::<PyS3Dataset>());
             assert_opts_optional(py, "PyDataset", py.get_type::<PyDataset>());
-            assert_opts_optional(
-                py,
-                "PyS3AsyncDataLoader",
-                py.get_type::<PyS3AsyncDataLoader>(),
-            );
             assert_opts_optional(py, "PyS3DatasetCompat", py.get_type::<PyS3DatasetCompat>());
             assert_opts_optional(
                 py,
