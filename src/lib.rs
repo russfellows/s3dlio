@@ -220,7 +220,7 @@ pub use s3_client::configure_for_concurrency;
 // pub use data_gen::generate_controlled_data;  // REMOVED: Use fill_controlled_data instead
 // #[allow(deprecated)]
 // pub use data_gen::generate_controlled_data_prand;  // REMOVED: Use fill_controlled_data instead
-pub use data_gen::fill_controlled_data; // Fill-in-place (respects Rayon pool context)
+pub use data_gen::fill_controlled_data; // Fill-in-place
 
 // ===== Re-exports expected by tests/test_dataloader.rs at the crate root =====
 // Types:

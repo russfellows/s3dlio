@@ -521,55 +521,27 @@ writer = s3dlio.create_s3_writer('s3://bucket/data.zst', options)
 writer.write_chunk(large_data_bytes)
 stats = writer.finalize()  # Returns (bytes_written, compressed_bytes)
 
-# Data generation with configurable modes
-s3dlio.put("s3://bucket/test-data-{}.bin", num=1000, size=4194304, 
-          data_gen_mode="streaming")  # 2.6-3.5x faster for most cases
+# Upload generated data: random, not compressible, and different for every object
+s3dlio.put("s3://bucket/", num=1000, template="test-data-{}.bin", size=4194304)
 ```
 
-**XorStream — dedup-safe data generation:**
+**Random data in memory of your own:**
 
-`XorStream` generates unique, incompressible data at ~15 GB/s per core without Rayon
-thread management overhead. Every `fill()` / `generate()` call is guaranteed to produce a
-different 512-byte-block-level fingerprint. Ideal for PUT-heavy benchmarks where many
-worker threads share a single generator.
+`generate_into_buffer()` writes straight into your buffer, with no copy. A buffer from `aligned_buffer()` starts on a page, so that `direct://`
+can also write it without a copy.
 
 ```python
 import s3dlio
-import numpy as np
 
-stream = s3dlio.XorStream()
-
-# --- Fastest path: in-place fill into pre-allocated bytearray ---
-buf = bytearray(8 * 1024 * 1024)   # 8 MiB working buffer
-stream.fill(buf)                    # fill once — unique payload
-stream.fill(buf)                    # fill again — different payload, guaranteed
-
-print(stream.objects_generated)     # == 2
-
-# --- Convenience path: allocate + fill in one call ---
-data = stream.generate(8 * 1024 * 1024)  # returns BytesView
-view = memoryview(data)                   # zero-copy Python view
-arr  = np.frombuffer(view, dtype=np.uint8)  # zero-copy numpy array
-
-# --- PUT with XorStream data (benchmark pattern) ---
-import threading
-
-def worker(stream, uri_template, n):
-    buf = bytearray(8 * 1024 * 1024)
-    for i in range(n):
-        stream.fill(buf)       # reuse buffer, unique data each time
-        s3dlio.put_bytes(uri_template.format(i), buf)
-
-threads = [threading.Thread(target=worker, args=(stream, "s3://bucket/obj-{}.bin", 100))
-           for _ in range(32)]
-for t in threads: t.start()
-for t in threads: t.join()
+buf = s3dlio.aligned_buffer(8 * 1024 * 1024)
+for i in range(100):
+    s3dlio.generate_into_buffer(buf)              # new data every time
+    s3dlio.put_bytes(f"direct:///data/obj-{i}.bin", buf)
 ```
 
 | Scenario | Best choice |
 |---|---|
-| High concurrency PUT (≥ 32 workers) | **`XorStream`** — no Rayon scheduling |
-| Medium objects 1–32 MiB | **`XorStream`** — no per-call allocation |
+| Many objects, one buffer for each worker | `aligned_buffer()` and `generate_into_buffer()` |
 | Controllable compress/dedup ratios | `generate_data()` / `Generator` |
 | Page-aligned buffers for `direct://` without copies | `aligned_buffer()` / `is_page_aligned()` ([guide](docs/PYTHON_API_GUIDE.md#page-aligned-buffers)) |
 | Very large objects (≥ 256 MiB) | `Generator.fill_chunk()` |
@@ -665,11 +637,9 @@ s3dlio delivers world-class performance across all operations:
 | **S3 PUT** | Up to 3.089 GB/s | Exceeds steady-state baseline by 17.8% |
 | **S3 GET** | Up to 4.826 GB/s | Near line-speed performance |
 | **Multi-Process** | 2-3x faster | Improvement over single process |
-| **Streaming Mode** | 2.6-3.5x faster | For 1-8MB objects vs single-pass |
 
 ### Optimization Features
 - **HTTP/2 Support (opt-in)**: HTTP/2 is supported but **not the default** — HTTP/1.1 is used unless you set `S3DLIO_H2C=1`. HTTP/2 is available for scenarios that benefit from multiplexing, but is typically slower for bulk storage workloads.
-- **Intelligent Defaults**: Streaming mode automatically selected based on benchmarks
 - **Multi-Process Architecture**: Massive parallelism for maximum performance
 - **Zero-Copy Streaming**: Memory-efficient operations for large datasets
 - **Configurable Chunk Sizes**: Fine-tune performance for your workload

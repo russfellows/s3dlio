@@ -76,7 +76,8 @@ Three places made data with code of their own. All generated data now comes from
 ### Changed — dgen-data 0.4.1 makes the generated data
 
 - Generated data costs far less CPU, and many processes share the threads that are of use instead of each starting one for every
-  CPU. Calls below 32 MiB run on the calling thread.
+  CPU. Calls below 32 MiB run on the calling thread. Set `DGEN_THREADS` for another number of threads; `threads=` with more than 1
+  and `S3DLIO_RT_THREADS` no longer have an effect on it (`threads=1` still means one).
 - **The same seed gives other bytes than before** (`Generator(seed=...)`, `generate_controlled_data_alt`), and data with a compression
   factor above 1 has another layout: every 4 KiB has the ratio.
 - **A streaming `Generator` in a forked process uses several threads again** (#297). It was limited to one if the parent had used a
@@ -100,6 +101,12 @@ schemes now use `put_bytes`, whatever the size. New test: `python/tests/test_dli
 
 Its `__aiter__` returned a loader instead of an iterator. An unused Rust class of the same name, which Python could not reach, is
 gone. `create_async_loader()` remains the loader to use.
+
+### Fixed — NPZ files
+
+- An NPZ archive of 4 GiB or more got sizes cut to 32 bits, and nothing could read it. It is now an error before anything is made.
+- The array in an NPZ object of `put` and `s3-cli put` had one element, whatever the size of its data. Its shape is now the number of
+  bytes.
 
 ### Tests
 

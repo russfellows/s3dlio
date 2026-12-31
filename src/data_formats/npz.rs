@@ -383,6 +383,12 @@ fn archive_len(members: &[Member<'_>]) -> Result<usize> {
             .checked_add(size)
             .ok_or_else(|| anyhow!("NPZ archive is too large"))?;
     }
+    // Its size fields have 32 bits (no ZIP64): more would be cut off, and the file unreadable.
+    if total >= u32::MAX as usize {
+        return Err(anyhow!(
+            "an NPZ archive of {total} bytes is not possible: it must be below 4 GiB"
+        ));
+    }
     Ok(total)
 }
 
@@ -774,7 +780,16 @@ pub fn list_npz_arrays(data: &[u8]) -> Result<Vec<String>> {
 
 #[cfg(test)]
 mod raw_archive_tests {
-    use super::generate_npz_bytes_raw;
+    use super::{generate_npz_bytes_raw, generate_npz_object};
+
+    /// Sizes from 4 GiB on used to be cut to 32 bits, which gave a file that nothing can read.
+    #[test]
+    fn an_archive_of_four_gib_is_refused_before_any_memory_is_taken() {
+        let shape = [1 << 30];
+        let error = generate_npz_object(&shape, "<f4", 1).expect_err("4 GiB of data");
+        assert!(error.to_string().contains("4 GiB"), "{error}");
+        assert!(generate_npz_bytes_raw(&shape, "<f4", 1).is_err());
+    }
 
     /// Two archives of one shape used to be the same, byte for byte.
     #[test]

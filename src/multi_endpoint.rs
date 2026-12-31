@@ -2199,17 +2199,14 @@ mod tests {
     // After the fix, URIs of the form s3://host:port/bucket/ each get their
     // own per-endpoint client with a distinct connection pool.
     //
-    // CRED_LOCK serializes tests that set AWS credential env vars.
-
-    /// Mutex to serialize tests that manipulate AWS credential env vars.
-    static CRED_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    // crate::test_env serializes tests that set AWS credential env vars.
 
     fn restore_env(key: &str, saved: Option<String>) {
         match saved {
             #[allow(deprecated)]
             Some(v) => std::env::set_var(key, v),
-            #[allow(deprecated)]
-            None => std::env::remove_var(key),
+            // Stays set: tests that set it without the lock could lose it.
+            None => {}
         }
     }
 
@@ -2249,7 +2246,7 @@ mod tests {
     /// without making any network calls.
     #[tokio::test]
     async fn test_s3_endpoints_with_explicit_hosts_create_per_endpoint_stores() {
-        let _guard = CRED_LOCK.lock().await;
+        let _guard = crate::test_env::lock_async().await;
 
         let saved_key = std::env::var("AWS_ACCESS_KEY_ID").ok();
         let saved_secret = std::env::var("AWS_SECRET_ACCESS_KEY").ok();
@@ -2312,7 +2309,7 @@ mod tests {
     /// `None` (global client).  After the fix, they return distinct URLs.
     #[tokio::test]
     async fn test_two_s3_endpoints_get_different_per_endpoint_clients() {
-        let _guard = CRED_LOCK.lock().await;
+        let _guard = crate::test_env::lock_async().await;
 
         let saved_key = std::env::var("AWS_ACCESS_KEY_ID").ok();
         let saved_secret = std::env::var("AWS_SECRET_ACCESS_KEY").ok();
@@ -2397,9 +2394,9 @@ mod tests {
         }
     }
 
-    /// Run `f` with fake AWS credentials set (restored afterwards), holding `CRED_LOCK`.
+    /// Run `f` with fake AWS credentials set (restored afterwards), holding the lock of `test_env`.
     fn with_fake_creds<T>(f: impl FnOnce() -> T) -> T {
-        let _cred = CRED_LOCK.blocking_lock();
+        let _cred = crate::test_env::lock();
         let saved_key = std::env::var("AWS_ACCESS_KEY_ID").ok();
         let saved_secret = std::env::var("AWS_SECRET_ACCESS_KEY").ok();
         let saved_region = std::env::var("AWS_REGION").ok();
@@ -3418,13 +3415,13 @@ mod tests {
 
     // =========================================================================
     // S3_ENDPOINT_URIS environment variable tests
-    // These tests use CRED_LOCK to serialize env-var manipulation.
+    // These tests use crate::test_env to serialize env-var manipulation.
     // =========================================================================
 
     /// `from_env` reads `S3_ENDPOINT_URIS` and creates a working store.
     #[tokio::test]
     async fn test_from_env_reads_s3_endpoint_uris() {
-        let _guard = CRED_LOCK.lock().await;
+        let _guard = crate::test_env::lock_async().await;
 
         let tmp1 = TempDir::new().unwrap();
         let tmp2 = TempDir::new().unwrap();
@@ -3452,7 +3449,7 @@ mod tests {
     /// `from_env` with only one URI in `S3_ENDPOINT_URIS` must succeed.
     #[tokio::test]
     async fn test_from_env_single_uri_works() {
-        let _guard = CRED_LOCK.lock().await;
+        let _guard = crate::test_env::lock_async().await;
 
         let tmp = TempDir::new().unwrap();
         let uri = format!("file://{}/", tmp.path().display());
@@ -3471,7 +3468,7 @@ mod tests {
     /// `from_env` when `S3_ENDPOINT_URIS` is not set must return an error mentioning the variable.
     #[tokio::test]
     async fn test_from_env_unset_fails() {
-        let _guard = CRED_LOCK.lock().await;
+        let _guard = crate::test_env::lock_async().await;
 
         let saved = std::env::var("S3_ENDPOINT_URIS").ok();
         #[allow(deprecated)]
@@ -3495,7 +3492,7 @@ mod tests {
     /// `from_env` when `S3_ENDPOINT_URIS` is an empty string must return an error.
     #[tokio::test]
     async fn test_from_env_empty_string_fails() {
-        let _guard = CRED_LOCK.lock().await;
+        let _guard = crate::test_env::lock_async().await;
 
         let saved = std::env::var("S3_ENDPOINT_URIS").ok();
         #[allow(deprecated)]
@@ -3514,7 +3511,7 @@ mod tests {
     /// `from_env` when `S3_ENDPOINT_URIS` contains MAX_ENDPOINTS+1 entries must return an error.
     #[tokio::test]
     async fn test_from_env_too_many_endpoints_fails() {
-        let _guard = CRED_LOCK.lock().await;
+        let _guard = crate::test_env::lock_async().await;
 
         // Build MAX+1 file:// URIs (directories needn't actually exist for creation to fail on count).
         let too_many = crate::constants::MAX_ENDPOINTS + 1;
@@ -3548,7 +3545,7 @@ mod tests {
     /// `from_env` works with both round_robin and least_connections strategies.
     #[tokio::test]
     async fn test_from_env_both_strategies_work() {
-        let _guard = CRED_LOCK.lock().await;
+        let _guard = crate::test_env::lock_async().await;
 
         let tmp1 = TempDir::new().unwrap();
         let tmp2 = TempDir::new().unwrap();
@@ -3586,7 +3583,7 @@ mod tests {
     /// confirming that ALL listed values are consumed, not just the first.
     #[tokio::test]
     async fn test_from_env_4_endpoints_all_present() {
-        let _guard = CRED_LOCK.lock().await;
+        let _guard = crate::test_env::lock_async().await;
 
         let dirs: Vec<TempDir> = (0..4).map(|_| TempDir::new().unwrap()).collect();
         let uris: Vec<String> = dirs
@@ -3615,7 +3612,7 @@ mod tests {
     /// Each entry is trimmed before use, so "  uri1  , uri2  " → 2 endpoints.
     #[tokio::test]
     async fn test_from_env_whitespace_is_trimmed() {
-        let _guard = CRED_LOCK.lock().await;
+        let _guard = crate::test_env::lock_async().await;
 
         let tmp1 = TempDir::new().unwrap();
         let tmp2 = TempDir::new().unwrap();
@@ -3644,7 +3641,7 @@ mod tests {
     /// This mirrors the YAML-config count test, but through the env-var path.
     #[tokio::test]
     async fn test_from_env_valid_counts_1_to_max() {
-        let _guard = CRED_LOCK.lock().await;
+        let _guard = crate::test_env::lock_async().await;
 
         let max = crate::constants::MAX_ENDPOINTS;
         // Pre-create MAX_ENDPOINTS temp dirs so we can slice them per iteration.

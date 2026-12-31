@@ -43,7 +43,7 @@ pub fn generate_object(cfg: &Config) -> anyhow::Result<Bytes> {
     // Every format is generated straight into the final object: nothing is generated first and
     // then copied into its container (HDF5 excepted, whose library keeps and copies an image).
     let object = match cfg.object_type {
-        ObjectType::Npz => npz_object(cfg.elements, total_bytes, dedup, compress)?,
+        ObjectType::Npz => npz_object(total_bytes, total_bytes, dedup, compress)?, // an array of bytes
         #[cfg(feature = "hdf5")]
         ObjectType::Hdf5 => {
             let data = generate_controlled_data_alt(total_bytes, dedup, compress, None);
@@ -355,6 +355,14 @@ mod tests {
         fill_controlled_data(&mut data, 1, 4);
         let left = left_by_zstd(&data);
         assert!((0.24..0.30).contains(&left), "zstd leaves {left:.3}");
+    }
+
+    #[test]
+    fn the_shape_of_an_npz_object_is_the_size_of_its_data() {
+        let config = Config::new_with_defaults(ObjectType::Npz, 1, 5000, 1, 1);
+        let object = generate_object(&config).expect("object");
+        let shape = b"'shape': (5000,)";
+        assert!(object.windows(shape.len()).any(|w| w == shape));
     }
 
     // -------------------------------------------------------------------------

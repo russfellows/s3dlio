@@ -95,9 +95,10 @@ pub fn try_generate_data_with_config(
     Ok(filled.into_bytes().slice(..size))
 }
 
-/// Fill `out` (`config.size` bytes) with one generator. Inside s3dlio's fork-aware pool (#297).
+/// Fill `out` (`config.size` bytes) with one generator. dgen-data has its own threads for large calls, which it shares with other
+/// processes and starts anew in a forked one, so s3dlio's pool is not involved.
 pub(crate) fn generate_into(config: GeneratorConfig, out: &mut [u8]) {
-    let written = crate::s3_client::with_rayon_pool(|| DataGenerator::new(config).fill_chunk(out));
+    let written = DataGenerator::new(config).fill_chunk(out);
     assert_eq!(written, out.len(), "dgen-data fills the whole buffer");
 }
 
@@ -110,7 +111,7 @@ pub(crate) fn generate_vec(size: usize, dedup: usize, compress: usize) -> Vec<u8
         compress_factor: compress.max(1),
         ..Default::default()
     };
-    match crate::s3_client::with_rayon_pool(|| generate_data(config)) {
+    match generate_data(config) {
         DataBuffer::Uma(vec) => vec,
         // Only with the `numa` feature and a node asked for, which this never does.
         #[allow(unreachable_patterns)]
@@ -121,8 +122,6 @@ pub(crate) fn generate_vec(size: usize, dedup: usize, compress: usize) -> Vec<u8
 /// Generate `size` bytes with controlled dedup/compress, returning `bytes::Bytes`.
 ///
 /// When `seed` is `Some(s)`, identical seeds produce identical byte sequences.
-/// Internally uses `DataGenerator` (streaming path) which honours the seed;
-/// the batch `generate_data` function ignores `config.seed` entirely.
 #[inline]
 pub fn generate_controlled_data_alt(
     size: usize,
