@@ -275,118 +275,50 @@ struct Reader<'a> {
     id: FileId,
 }
 
-/// The OS errors that mean "this file or filesystem does not do O_DIRECT here" (as opposed to a
-/// real failure): the read is retried buffered, as the allocating `get` does.
-#[cfg(unix)]
-fn direct_refused(e: &io::Error) -> bool {
-    matches!(
-        e.raw_os_error(),
-        Some(libc::EINVAL) | Some(libc::EOPNOTSUPP)
+/// A failed O_DIRECT system call on `path`: typed like [`io_failure`], keeping the OS error. The
+/// read is never retried buffered (#318).
+fn direct_failure(
+    provider: &'static str,
+    path: &Path,
+    operation: &str,
+    e: io::Error,
+) -> anyhow::Error {
+    let kind = kind_of_io(&e);
+    attach_object_error(
+        anyhow::Error::new(e),
+        kind,
+        provider,
+        format!("O_DIRECT {operation} failed for {}", path.display()),
     )
 }
 
 #[cfg(all(unix, test))]
 thread_local! {
-    /// Test hook: make the next O_DIRECT open fail with EINVAL, as a filesystem that does not
-    /// support O_DIRECT does.
-    pub(crate) static REFUSE_DIRECT_OPEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
-/// Tests that assert on the process-wide fallback counter or on the fallback log, and the tests
-/// that cause many fallbacks, exclude each other through this lock (the counter is shared by every
-/// parallel test; tracing's callsite-interest cache also makes a scoped subscriber miss events
-/// that another thread emits from the same callsites at the same time).
-#[cfg(test)]
-pub(crate) static FALLBACK_GLOBALS: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-#[cfg(all(unix, test))]
-thread_local! {
-    /// Test hook: `(chunk offset, after)`: make the O_DIRECT attempt at that chunk fail with
-    /// EINVAL once, before reading it (`after == false`) or after it was read in full
-    /// (`after == true`), as a mid-file alignment rule of a filesystem would.
-    pub(crate) static FORCE_EINVAL: std::cell::Cell<Option<(usize, bool)>> = const { std::cell::Cell::new(None) };
-    /// Test hook: how many times THIS thread fell back from O_DIRECT (the process-wide counter
-    /// is shared with every parallel test).
-    pub(crate) static TEST_FALLBACKS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     /// Test hook: every page-cache hint this thread applied.
     pub(crate) static HINTS_APPLIED: std::cell::RefCell<Vec<PageCacheMode>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
-/// Test hook: whether the injected EINVAL is due for the attempt at `offset`.
-#[cfg(all(unix, test))]
-fn inject_einval(offset: usize, after: bool) -> bool {
-    FORCE_EINVAL.with(|f| {
-        if f.get() == Some((offset, after)) {
-            f.set(None);
-            true
-        } else {
-            false
-        }
-    })
-}
-
 /// The `open(2)` flag for direct I/O. Linux only: other Unixes have no `O_DIRECT` (macOS uses
 /// `fcntl(F_NOCACHE)`, which has different alignment rules), so there [`open_direct`] reports
-/// the same refusal a filesystem without O_DIRECT gives and the read is done buffered, exactly
-/// like the fallback. (The rest of the crate\'s `direct://` write path still assumes Linux.)
+/// the same refusal a filesystem without O_DIRECT gives. (The rest of the crate\'s `direct://`
+/// write path still assumes Linux.)
 #[cfg(target_os = "linux")]
 const O_DIRECT_FLAG: libc::c_int = libc::O_DIRECT;
 #[cfg(all(unix, not(target_os = "linux")))]
 const O_DIRECT_FLAG: libc::c_int = 0;
 
 #[cfg(unix)]
-fn open_direct(path: &Path) -> io::Result<File> {
+pub(crate) fn open_direct(path: &Path) -> io::Result<File> {
     use std::os::unix::fs::OpenOptionsExt;
-    #[cfg(test)]
-    if REFUSE_DIRECT_OPEN.with(|r| r.get()) {
-        return Err(io::Error::from_raw_os_error(libc::EINVAL));
-    }
     if O_DIRECT_FLAG == 0 {
         return Err(io::Error::from_raw_os_error(libc::EINVAL));
     }
+    #[cfg(test)]
+    crate::direct_fault::on_open(path)?;
     std::fs::OpenOptions::new()
         .read(true)
         .custom_flags(O_DIRECT_FLAG)
         .open(path)
-}
-
-/// Count one `get_into` that fell back from O_DIRECT to buffered reads.
-#[cfg(unix)]
-fn note_fallback() {
-    crate::file_store_direct::note_get_fallback();
-    #[cfg(test)]
-    TEST_FALLBACKS.with(|c| c.set(c.get() + 1));
-}
-
-/// Log that O_DIRECT was refused, so the read went through buffered I/O. A filesystem that
-/// refuses O_DIRECT refuses it for EVERY read, so only the first occurrence in the process is a
-/// WARN (the operator needs to know once); the rest are DEBUG lines. The counter
-/// (`DirectIoCounters::get_fallbacks`) still ticks for every call.
-#[cfg(unix)]
-fn log_fallback(what: &str, path: &Path, cause: &io::Error) {
-    static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    log_fallback_with(&WARNED, what, path, cause);
-}
-
-#[cfg(unix)]
-fn log_fallback_with(
-    warned: &std::sync::atomic::AtomicBool,
-    what: &str,
-    path: &Path,
-    cause: &io::Error,
-) {
-    if !warned.swap(true, std::sync::atomic::Ordering::Relaxed) {
-        tracing::warn!(
-            "O_DIRECT {what} failed for {}, reading with regular I/O: {cause} \
-             (further fallbacks are logged at DEBUG; see DirectIoCounters::get_fallbacks)",
-            path.display()
-        );
-    } else {
-        tracing::debug!(
-            "O_DIRECT {what} failed for {}, reading with regular I/O: {cause}",
-            path.display()
-        );
-    }
 }
 
 /// One `read` at `offset` into `buf`; returns the bytes read (0 at the end of the file).
@@ -447,26 +379,29 @@ impl<'a> Reader<'a> {
     }
 
     fn open_file(spec: &LocalRead<'_>, size: u64) -> Result<(File, Mode)> {
-        #[cfg(unix)]
+        // A file at or above the store's opt-out size is read with O_DIRECT or not at all.
         if let Some(direct) = spec.direct {
             if size >= direct.min_io_size as u64 {
-                match open_direct(spec.path) {
-                    Ok(file) => {
-                        return Ok((
-                            file,
-                            Mode::Direct {
-                                alignment: crate::file_store_direct::direct_alignment(
-                                    direct.alignment,
-                                ),
-                            },
-                        ));
-                    }
-                    Err(e) if direct_refused(&e) => {
-                        note_fallback();
-                        log_fallback("open", spec.path, &e);
-                    }
-                    Err(e) => return Err(io_failure(spec.provider, spec.path, "open", e)),
-                }
+                #[cfg(unix)]
+                return match open_direct(spec.path) {
+                    Ok(file) => Ok((
+                        file,
+                        Mode::Direct {
+                            alignment: crate::file_store_direct::direct_alignment(direct.alignment),
+                        },
+                    )),
+                    Err(e) => Err(direct_failure(spec.provider, spec.path, "open", e)),
+                };
+                #[cfg(not(unix))]
+                return Err(direct_failure(
+                    spec.provider,
+                    spec.path,
+                    "open",
+                    io::Error::new(
+                        io::ErrorKind::Unsupported,
+                        "O_DIRECT is not available on this platform",
+                    ),
+                ));
             }
         }
         let file =
@@ -481,72 +416,13 @@ impl<'a> Reader<'a> {
     }
 
     /// Read `dst` (the chunk at `offset` of the object) and record what was filled.
-    fn read_chunk(&mut self, dst: &mut [u8], offset: usize, span: &mut SpanMark<'_>) -> Result<()> {
-        let first = self.attempt(dst, offset, span);
-        #[cfg(unix)]
-        let first = match first {
-            Err(ChunkError::Io(e))
-                if matches!(self.mode, Mode::Direct { .. }) && direct_refused(&e) =>
-            {
-                // O_DIRECT is refused for this file after all (an alignment or filesystem rule
-                // the open did not reveal): read the chunk, and the rest, with regular I/O.
-                self.fall_back_to_buffered(&e)?;
-                self.attempt(dst, offset, span)
-            }
-            other => other,
-        };
-        first.map_err(|e| self.classify(e, span.mark()))
-    }
-
-    /// Continue with buffered reads on the SAME open file: O_DIRECT is cleared from the
-    /// descriptor (`fcntl(F_SETFL)`; Linux lets a descriptor drop `O_DIRECT`). The path is never
-    /// reopened, because the path may name a different file by now and the chunks already read
-    /// came from this one.
-    #[cfg(unix)]
-    fn fall_back_to_buffered(&mut self, cause: &io::Error) -> Result<()> {
-        use std::os::fd::AsRawFd;
-        note_fallback();
-        log_fallback("read", self.spec.path, cause);
-        let fd = self.file.as_raw_fd();
-        // SAFETY: `fd` is owned by `self.file`, open for the duration of both calls.
-        let cleared = unsafe {
-            let flags = libc::fcntl(fd, libc::F_GETFL);
-            flags >= 0
-                && libc::fcntl(fd, libc::F_SETFL, flags & !O_DIRECT_FLAG) >= 0
-                && libc::fcntl(fd, libc::F_GETFL) & O_DIRECT_FLAG == 0
-        };
-        if !cleared {
-            return Err(io_failure(
-                self.spec.provider,
-                self.spec.path,
-                "switch to buffered reads on",
-                io::Error::last_os_error(),
-            ));
-        }
-        self.mode = Mode::Buffered;
-        Ok(())
-    }
-
-    fn attempt(
-        &self,
-        dst: &mut [u8],
-        offset: usize,
-        span: &mut SpanMark<'_>,
-    ) -> Result<(), ChunkError> {
-        #[cfg(all(unix, test))]
-        if matches!(self.mode, Mode::Direct { .. }) && inject_einval(offset, false) {
-            return Err(ChunkError::Io(io::Error::from_raw_os_error(libc::EINVAL)));
-        }
+    fn read_chunk(&self, dst: &mut [u8], offset: usize, span: &mut SpanMark<'_>) -> Result<()> {
         let read = match self.mode {
             Mode::Buffered => self.read_buffered(dst, offset, span),
             #[cfg(unix)]
             Mode::Direct { alignment } => self.read_direct(dst, offset, alignment, span),
         };
-        #[cfg(all(unix, test))]
-        if read.is_ok() && matches!(self.mode, Mode::Direct { .. }) && inject_einval(offset, true) {
-            return Err(ChunkError::Io(io::Error::from_raw_os_error(libc::EINVAL)));
-        }
-        read
+        read.map_err(|e| self.classify(e, span.mark()))
     }
 
     /// `pread` until `dst` is full, straight into it.
@@ -687,7 +563,11 @@ impl<'a> Reader<'a> {
                     ),
                 ))
             }
-            ChunkError::Io(e) => io_failure(spec.provider, spec.path, "read", e),
+            ChunkError::Io(e) => match self.mode {
+                Mode::Buffered => io_failure(spec.provider, spec.path, "read", e),
+                #[cfg(unix)]
+                Mode::Direct { .. } => direct_failure(spec.provider, spec.path, "read", e),
+            },
             ChunkError::Progress(e) => {
                 attach_object_error(e, ObjectErrorKind::Other, spec.provider, "progress")
             }
@@ -742,7 +622,7 @@ pub(crate) async fn get_into(
     progress: &ReceiveProgress,
 ) -> Result<()> {
     let expected = dst.len();
-    let Some(mut reader) = blocking_io(|| Reader::open(spec, expected))? else {
+    let Some(reader) = blocking_io(|| Reader::open(spec, expected))? else {
         return Ok(());
     };
     let mut span = SpanMark::new(progress);
@@ -768,8 +648,6 @@ mod mid_read_tests;
 mod tests {
     use super::*;
 
-    const MIB: usize = 1024 * 1024;
-
     fn pattern(len: usize) -> Vec<u8> {
         (0..len)
             .map(|i| ((i % 160) + (i / 160) % 5) as u8)
@@ -792,60 +670,10 @@ mod tests {
         })
     }
 
-    /// A filesystem (or file) that refuses O_DIRECT at open falls back to a buffered read into
-    /// the same buffer: same bytes, the fallback counted, nothing written past the buffer.
+    /// A directory is a plain typed failure, not an O_DIRECT transfer.
     #[tokio::test(flavor = "current_thread")]
-    #[allow(clippy::await_holding_lock)] // current-thread test
-    async fn a_refused_o_direct_open_falls_back_to_a_buffered_read() {
-        let _exclusive = FALLBACK_GLOBALS
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+    async fn a_directory_is_a_typed_error() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("f.bin");
-        let data = pattern(3 * MIB + 5);
-        std::fs::write(&path, &data).unwrap();
-
-        let before = crate::file_store_direct::direct_io_counters();
-        TEST_FALLBACKS.with(|c| c.set(0));
-        REFUSE_DIRECT_OPEN.with(|r| r.set(true));
-        let mut dst = vec![0xA5u8; data.len() + 16];
-        let progress = ReceiveProgress::new();
-        let r = get_into(
-            &spec(&path, direct_params()),
-            &mut dst[..data.len()],
-            &progress,
-        )
-        .await;
-        REFUSE_DIRECT_OPEN.with(|r| r.set(false));
-        r.unwrap();
-        assert_eq!(&dst[..data.len()], data.as_slice());
-        assert!(dst[data.len()..].iter().all(|b| *b == 0xA5));
-        assert_eq!(progress.filled(), data.len() as u64);
-        let after = crate::file_store_direct::direct_io_counters();
-        assert!(
-            after.get_fallbacks > before.get_fallbacks,
-            "the fallback is counted"
-        );
-        // Not `direct_gets == before`: that counter is process-wide and the `direct://` unit
-        // tests of other modules do successful direct gets in parallel (small objects are direct
-        // since #296). This thread's own counter proves the fallback.
-        assert_eq!(
-            TEST_FALLBACKS.with(|c| c.get()),
-            1,
-            "one fallback, not a direct get"
-        );
-    }
-
-    /// An error that is NOT a refusal of O_DIRECT is never retried buffered: a directory is a
-    /// plain typed failure, and no fallback is counted.
-    #[tokio::test(flavor = "current_thread")]
-    #[allow(clippy::await_holding_lock)] // current-thread test
-    async fn a_directory_is_not_retried_buffered() {
-        let _exclusive = FALLBACK_GLOBALS
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let dir = tempfile::tempdir().unwrap();
-        let before = crate::file_store_direct::direct_io_counters();
         let err = get_into(
             &spec(dir.path(), direct_params()),
             &mut [0u8; 8],
@@ -857,8 +685,6 @@ mod tests {
             crate::object_error::object_error(&err).map(|e| e.kind),
             Some(ObjectErrorKind::Other)
         );
-        let after = crate::file_store_direct::direct_io_counters();
-        assert_eq!(after.get_fallbacks, before.get_fallbacks);
     }
 
     /// The reader records every copy as one contiguous run: the total is the destination

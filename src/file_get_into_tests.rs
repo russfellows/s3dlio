@@ -3,15 +3,16 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 // SPDX-FileCopyrightText: 2025 Russ Fellows <russ.fellows@gmail.com>
 //
-// In-crate tests of `file_get_into` that need its test seams (see `FORCE_EINVAL`,
-// `TEST_FALLBACKS`, `HINTS_APPLIED`): a mid-read EINVAL from O_DIRECT, the identity of the file
-// across a fallback, the page-cache hint, the wording of a short read, and the fallback log.
+// In-crate tests of `file_get_into` that need its test seams (`HINTS_APPLIED`, and the O_DIRECT
+// faults of `direct_fault`): a mid-read EINVAL from O_DIRECT, the opt-out size, the page-cache
+// hint, the wording of a short read, and the file identity.
 //
 // Mid-read interleavings are deterministic: the future is polled by hand once (which reads the
 // first chunk and yields), the file is changed, and the future is polled to the end. Every
 // test runs on the thread that owns the thread-local seams.
 
 use super::*;
+use crate::direct_fault::{arm, Action, At, Op};
 use crate::memory::AlignedBuf;
 use std::pin::pin;
 use std::task::{Context, Poll};
@@ -117,79 +118,61 @@ fn kind(e: &anyhow::Error) -> ObjectErrorKind {
         .kind
 }
 
-fn fallbacks() -> u64 {
-    crate::file_store_direct::direct_io_counters().get_fallbacks
-}
-
 // ---------------------------------------------------------------------------------------
 // M6: an EINVAL from O_DIRECT in the MIDDLE of the read
 // ---------------------------------------------------------------------------------------
 
-/// O_DIRECT is refused for a later chunk (before it was read, and after it was read in full):
-/// the rest of the read continues buffered, the bytes are exact, the fallback is counted ONCE,
-/// and progress is not counted twice for the chunk that was read twice.
+/// O_DIRECT is refused for a later chunk: the read fails with that error (#318), progress counts
+/// only what was read, and nothing past the failed chunk is touched.
 #[tokio::test(flavor = "current_thread")]
-async fn a_mid_read_einval_falls_back_once_and_counts_progress_once() {
+async fn a_mid_read_einval_is_returned() {
     let Some(dir) = odirect_dir() else { return };
-    for (after, off, len) in [
-        (false, 0, 40 * MIB),
-        (true, 0, 40 * MIB),
-        (false, 1, 40 * MIB + 4097),
-        (true, 1, 40 * MIB + 4097),
-    ] {
+    for (off, len) in [(0, 40 * MIB), (1, 40 * MIB + 4097)] {
         let data = pattern(len);
         let path = dir.path().join("mid.bin");
         std::fs::write(&path, &data).unwrap();
-        FORCE_EINVAL.with(|f| f.set(Some((GET_INTO_CHUNK_BYTES, after))));
-        TEST_FALLBACKS.with(|c| c.set(0));
-        let global_before = fallbacks();
+        let fault = arm(
+            &path,
+            Op::Read,
+            At::From(GET_INTO_CHUNK_BYTES as u64),
+            Action::Fail(libc::EINVAL),
+        );
 
         let mut back = backing(len);
         let progress = ReceiveProgress::new();
-        get_into(
+        let err = get_into(
             &direct_spec(&path),
             &mut back.as_mut_slice()[off..off + len],
             &progress,
         )
         .await
-        .unwrap_or_else(|e| panic!("after={after} off={off}: {e:#}"));
+        .expect_err("the second chunk is refused");
 
+        assert!(fault.hits() > 0);
+        assert_eq!(
+            err.chain()
+                .find_map(|e| e.downcast_ref::<io::Error>())
+                .and_then(io::Error::raw_os_error),
+            Some(libc::EINVAL),
+            "{err:#}"
+        );
+        assert_eq!(progress.filled(), GET_INTO_CHUNK_BYTES as u64);
         let all = back.as_slice();
-        assert!(
-            all[off..off + len] == *data,
-            "after={after} off={off}: content"
-        );
-        assert!(all[..off].iter().all(|b| *b == FILL));
-        assert!(all[off + len..].iter().all(|b| *b == FILL));
-        assert_eq!(
-            progress.filled(),
-            len as u64,
-            "after={after} off={off}: a chunk read twice is counted once"
-        );
-        assert_eq!(
-            TEST_FALLBACKS.with(|c| c.get()),
-            1,
-            "after={after} off={off}: one fallback for the whole read (it is sticky)"
-        );
-        assert!(
-            fallbacks() > global_before,
-            "the process-wide counter ticked"
-        );
-        assert_eq!(FORCE_EINVAL.with(|f| f.get()), None, "the injection fired");
+        assert!(all[off..off + GET_INTO_CHUNK_BYTES] == data[..GET_INTO_CHUNK_BYTES]);
+        assert!(all[off + GET_INTO_CHUNK_BYTES..].iter().all(|b| *b == FILL));
     }
 }
 
-/// After the fallback the read continues on the SAME open file: the path is replaced in the
-/// middle of the read, and the result is an error, never `Ok` with bytes from two inodes.
+/// The read stays on the file it opened: the path is replaced in the middle of the read, and the
+/// result is an error, never `Ok` with bytes from two inodes.
 #[tokio::test(flavor = "current_thread")]
-async fn a_fallback_never_reopens_the_path() {
+async fn a_read_never_reopens_the_path() {
     let Some(dir) = odirect_dir() else { return };
     for off in [0usize, 1] {
         let len = 40 * MIB;
         let data = pattern(len);
         let path = dir.path().join("swap.bin");
         std::fs::write(&path, &data).unwrap();
-        FORCE_EINVAL.with(|f| f.set(Some((GET_INTO_CHUNK_BYTES, false))));
 
         let mut back = backing(len);
         let progress = ReceiveProgress::new();
@@ -358,68 +341,19 @@ async fn the_stores_apply_the_hint_they_are_configured_with() {
 }
 
 // ---------------------------------------------------------------------------------------
-// the fallback is counted per call
+// small files and the opt-out size
 // ---------------------------------------------------------------------------------------
 
-/// Every call that falls back ticks the counter, whatever is logged.
+/// #296: a file smaller than one block is read with O_DIRECT like any other, and a refused open
+/// or read of it is an error too (#318).
 #[tokio::test(flavor = "current_thread")]
-async fn every_refused_open_is_counted() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("f.bin");
-    let data = pattern(MIB + 5);
-    std::fs::write(&path, &data).unwrap();
-    TEST_FALLBACKS.with(|c| c.set(0));
-    let global_before = fallbacks();
-    REFUSE_DIRECT_OPEN.with(|r| r.set(true));
-    for _ in 0..3 {
-        let mut dst = vec![0u8; data.len()];
-        get_into(&direct_spec(&path), &mut dst, &ReceiveProgress::new())
-            .await
-            .unwrap();
-        assert!(dst == data);
-    }
-    REFUSE_DIRECT_OPEN.with(|r| r.set(false));
-    assert_eq!(TEST_FALLBACKS.with(|c| c.get()), 3);
-    assert!(fallbacks() >= global_before + 3);
-}
-
-/// #296: a file smaller than one block is read with O_DIRECT like any other, and the fallback
-/// still works for it: a refused open, and an EINVAL on the (only) read, each fall back to
-/// buffered reads of exactly the file's bytes, counted once.
-#[tokio::test(flavor = "current_thread")]
-#[allow(clippy::await_holding_lock)] // current-thread test; the lock only excludes the log test
-async fn a_sub_block_file_falls_back_when_o_direct_is_refused() {
-    let _exclusive = FALLBACK_GLOBALS
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+async fn a_sub_block_file_returns_the_o_direct_error() {
     let Some(dir) = odirect_dir() else { return };
     for len in [1usize, 100, 3901, PAGE - 1, PAGE + 1] {
-        let data = pattern(len);
         let path = dir.path().join("small.bin");
-        std::fs::write(&path, &data).unwrap();
-
-        // The open is refused.
-        TEST_FALLBACKS.with(|c| c.set(0));
-        REFUSE_DIRECT_OPEN.with(|r| r.set(true));
-        let mut back = backing(len);
-        let progress = ReceiveProgress::new();
-        get_into(
-            &direct_spec_all(&path),
-            &mut back.as_mut_slice()[1..1 + len],
-            &progress,
-        )
-        .await
-        .unwrap();
-        REFUSE_DIRECT_OPEN.with(|r| r.set(false));
-        assert!(back.as_slice()[1..1 + len] == *data, "{len}: refused open");
-        assert!(back.as_slice()[..1].iter().all(|b| *b == FILL));
-        assert!(back.as_slice()[1 + len..].iter().all(|b| *b == FILL));
-        assert_eq!(TEST_FALLBACKS.with(|c| c.get()), 1, "{len}: refused open");
-
-        // The read is refused (before it is done, and after it was done in full).
-        for after in [false, true] {
-            TEST_FALLBACKS.with(|c| c.set(0));
-            FORCE_EINVAL.with(|f| f.set(Some((0, after))));
+        std::fs::write(&path, pattern(len)).unwrap();
+        for op in [Op::Open, Op::Read] {
+            let _fault = arm(&path, op, At::Any, Action::Fail(libc::EINVAL));
             let mut back = backing(len);
             let progress = ReceiveProgress::new();
             get_into(
@@ -428,29 +362,14 @@ async fn a_sub_block_file_falls_back_when_o_direct_is_refused() {
                 &progress,
             )
             .await
-            .unwrap();
-            assert_eq!(
-                FORCE_EINVAL.with(|f| f.get()),
-                None,
-                "{len}: the injection fired"
-            );
-            assert!(
-                back.as_slice()[..len] == *data,
-                "{len}: EINVAL after={after}"
-            );
-            assert!(back.as_slice()[len..].iter().all(|b| *b == FILL));
-            assert_eq!(progress.filled(), len as u64);
-            assert_eq!(
-                TEST_FALLBACKS.with(|c| c.get()),
-                1,
-                "{len}: EINVAL after={after}"
-            );
+            .expect_err("refused");
+            assert!(back.as_slice().iter().all(|b| *b == FILL), "{len} {op:?}");
         }
     }
 }
 
 /// The explicit opt-out: with `min_io_size` above the file's size the file is read buffered and
-/// no direct attempt (so no fallback either) is made.
+/// no direct attempt is made.
 #[tokio::test(flavor = "current_thread")]
 async fn the_min_io_size_opt_out_reads_a_small_file_buffered() {
     let dir = tempfile::tempdir().unwrap();
@@ -464,20 +383,13 @@ async fn the_min_io_size_opt_out_reads_a_small_file_buffered() {
         }),
         ..direct_spec(&path)
     };
-    TEST_FALLBACKS.with(|c| c.set(0));
-    // A direct attempt would be counted as a fallback because the open is refused here.
-    REFUSE_DIRECT_OPEN.with(|r| r.set(true));
+    let fault = arm(&path, Op::Open, At::Any, Action::Fail(libc::EINVAL));
     let mut dst = vec![0u8; data.len()];
     get_into(&spec, &mut dst, &ReceiveProgress::new())
         .await
         .unwrap();
-    REFUSE_DIRECT_OPEN.with(|r| r.set(false));
     assert!(dst == data);
-    assert_eq!(
-        TEST_FALLBACKS.with(|c| c.get()),
-        0,
-        "no direct attempt was made"
-    );
+    assert_eq!(fault.hits(), 0, "no direct attempt was made");
 }
 
 // ---------------------------------------------------------------------------------------
@@ -535,60 +447,6 @@ fn a_short_read_says_where_the_file_ended() {
             actual: Some(MIB as u64)
         }
     );
-}
-
-// ---------------------------------------------------------------------------------------
-// the fallback log: WARN once, DEBUG after
-// ---------------------------------------------------------------------------------------
-
-#[derive(Clone, Default)]
-struct LogBuf(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
-
-impl std::io::Write for LogBuf {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.0.lock().unwrap().extend_from_slice(buf);
-        Ok(buf.len())
-    }
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
-}
-
-/// The first refusal in a process is a WARN, every later one a DEBUG line (and the message
-/// still names the file and the cause).
-#[test]
-fn only_the_first_fallback_is_a_warning() {
-    let _exclusive = FALLBACK_GLOBALS
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let log = LogBuf::default();
-    let sink = log.clone();
-    let subscriber = tracing_subscriber::fmt()
-        .with_max_level(tracing::Level::DEBUG)
-        .with_ansi(false)
-        .with_writer(move || sink.clone())
-        .finish();
-    let warned = std::sync::atomic::AtomicBool::new(false);
-    let cause = io::Error::from_raw_os_error(libc::EINVAL);
-    tracing::subscriber::with_default(subscriber, || {
-        for i in 0..5 {
-            log_fallback_with(&warned, "open", Path::new(&format!("/data/f{i}")), &cause);
-        }
-    });
-    let text = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
-    let lines: Vec<&str> = text.lines().collect();
-    assert_eq!(lines.len(), 5, "{text}");
-    assert!(
-        lines[0].contains(" WARN ") && lines[0].contains("/data/f0"),
-        "{text}"
-    );
-    for (i, line) in lines.iter().enumerate().skip(1) {
-        assert!(
-            line.contains(" DEBUG ") && line.contains(&format!("/data/f{i}")),
-            "{text}"
-        );
-        assert!(!line.contains(" WARN "), "{text}");
-    }
 }
 
 // ---------------------------------------------------------------------------------------

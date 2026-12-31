@@ -296,8 +296,8 @@ async fn r7_direct_get_range_returns_slice_of_owned_aligned_buffer() {
     assert!(none.is_empty());
 }
 
-/// The `direct://` writer in buffered mode (`direct_io == false`, also the mode a filesystem
-/// without O_DIRECT falls back to) had the same tokio copy as the `file://` writer.
+/// The `direct://` writer in buffered mode (`direct_io == false`, the only buffered mode of
+/// this writer) had the same tokio copy as the `file://` writer.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn w5_direct_writer_buffered_mode_does_not_copy_into_tokio_buffer() {
     let _g = SERIAL.lock().await;
@@ -324,13 +324,14 @@ async fn w5_direct_writer_buffered_mode_does_not_copy_into_tokio_buffer() {
     assert_eq!(std::fs::read(dir.path().join("w5d.bin")).unwrap(), chunk);
 }
 
-/// The `direct://` range-read fallbacks (buffered mode) also read through tokio's buffer.
+/// `direct://` range reads in buffered mode (`direct_io == false`) do not read through tokio's
+/// buffer either.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn r6_direct_buffered_get_range_does_not_copy_through_tokio_buffer() {
     let _g = SERIAL.lock().await;
     let dir = tempfile::tempdir().unwrap();
     // The O_DIRECT-disabled store has no aligned fast path: the range is read by the buffered
-    // fallback.  (A filesystem without O_DIRECT reaches the same fallback after a failed try.)
+    // range read.
     let config = FileSystemConfig {
         direct_io: false,
         ..FileSystemConfig::default()
@@ -436,7 +437,7 @@ async fn r6_direct_buffered_range_engine_reads_straight_into_the_master_buffer()
 }
 
 /// Fix round, item 3: `get_range(uri, offset, Some(u64::MAX))` is "to the end of the file" on
-/// every local store (it was on `direct://` before the buffered fallback was rewritten, which
+/// every local store (it was on `direct://` before its buffered range read was rewritten, which
 /// then tried to allocate `usize::MAX` bytes and panicked). A length beyond the end of the file
 /// is clamped to it; nothing panics.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

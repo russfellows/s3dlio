@@ -1,0 +1,403 @@
+// src/file_store_direct_318_tests.rs
+//
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-FileCopyrightText: 2025 Russ Fellows <russ.fellows@gmail.com>
+
+//! #318: `direct://` never falls back to buffered I/O. An O_DIRECT failure is returned with its
+//! OS error, and everything the fallback used to cover up works with O_DIRECT itself.
+
+use super::*;
+use crate::direct_fault::{arm, Action, At, Op};
+use crate::file_store::FileSystemObjectStore;
+
+const MIB: usize = 1024 * 1024;
+const PAGE: usize = 4096;
+const CHUNK: usize = crate::file_get_into::GET_INTO_CHUNK_BYTES;
+
+/// The errors a `direct://` transfer must hand back untouched.
+const ERRNOS: [i32; 8] = [
+    libc::EINVAL,
+    libc::EOPNOTSUPP,
+    libc::EIO,
+    libc::EACCES,
+    libc::EPERM,
+    libc::EROFS,
+    libc::ENOSPC,
+    libc::EDQUOT,
+];
+
+fn pattern(len: usize) -> Vec<u8> {
+    (0..len)
+        .map(|i| ((i * 31 + i / 4096) % 251) as u8)
+        .collect()
+}
+
+/// A scratch directory on a filesystem that does O_DIRECT, or `None` (a reported skip).
+fn odirect_dir() -> Option<tempfile::TempDir> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let base = std::env::var_os("S3DLIO_TEST_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("target/tmp"));
+    std::fs::create_dir_all(&base).unwrap();
+    let dir = tempfile::Builder::new()
+        .prefix("direct318-")
+        .tempdir_in(base)
+        .unwrap();
+    let probe = dir.path().join("probe");
+    std::fs::write(&probe, [0u8; PAGE]).unwrap();
+    let opened = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECT)
+        .open(&probe);
+    if opened.is_err() {
+        crate::test_env::skip("the scratch filesystem refuses O_DIRECT; set S3DLIO_TEST_DIR");
+        return None;
+    }
+    Some(dir)
+}
+
+fn store() -> ConfigurableFileSystemObjectStore {
+    ConfigurableFileSystemObjectStore::with_direct_io()
+}
+
+/// A store whose whole-object GET goes through the range engine, in 1 MiB ranges.
+fn range_engine_store() -> ConfigurableFileSystemObjectStore {
+    ConfigurableFileSystemObjectStore::new(FileSystemConfig {
+        enable_range_engine: true,
+        range_engine: RangeEngineConfig {
+            chunk_size: MIB,
+            max_concurrent_ranges: 4,
+            min_split_size: MIB as u64,
+            ..RangeEngineConfig::default()
+        },
+        ..FileSystemConfig::direct_io()
+    })
+}
+
+fn uri(path: &Path) -> String {
+    format!("direct://{}", path.display())
+}
+
+fn errno_of(err: &anyhow::Error) -> Option<i32> {
+    err.chain()
+        .find_map(|e| e.downcast_ref::<std::io::Error>())
+        .and_then(std::io::Error::raw_os_error)
+}
+
+/// The error keeps the errno and names the operation, the file and the cause.
+fn check(err: anyhow::Error, errno: i32, operation: &str, path: &Path) {
+    let text = format!("{err:#}");
+    assert_eq!(errno_of(&err), Some(errno), "{text}");
+    assert!(text.contains(operation), "no '{operation}' in: {text}");
+    assert!(text.contains(&path.display().to_string()), "{text}");
+    let cause = std::io::Error::from_raw_os_error(errno).to_string();
+    assert!(text.contains(&cause), "no cause in: {text}");
+    let counters = direct_io_counters();
+    assert_eq!(
+        (counters.put_fallbacks, counters.get_fallbacks),
+        (0, 0),
+        "{text}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_put_returns_the_os_error_and_writes_nothing_buffered() {
+    let Some(dir) = odirect_dir() else { return };
+    let store = store();
+    // Small (private buffer), large (pooled buffers), and large from an aligned source.
+    let mut aligned = AlignedBuf::new_zeroed(2 * MIB, PAGE).unwrap();
+    aligned.as_mut_slice().copy_from_slice(&pattern(2 * MIB));
+    let payloads = [
+        Bytes::from(pattern(100)),
+        Bytes::from(pattern(40 * MIB + 5)).slice(1..),
+        Bytes::from_owner(AlignedBytes {
+            buf: aligned,
+            start: 0,
+            len: 2 * MIB,
+        }),
+    ];
+    for (i, data) in payloads.iter().enumerate() {
+        for errno in ERRNOS {
+            for op in [Op::Open, Op::Write] {
+                let path = dir.path().join(format!("put-{i}-{errno}-{op:?}"));
+                // A write fault needs the file to exist to be matched to it.
+                std::fs::write(&path, b"").unwrap();
+                let fault = arm(&path, op, At::Any, Action::Fail(errno));
+                let err = store
+                    .put(&uri(&path), data.clone())
+                    .await
+                    .expect_err(&format!("put {i} {op:?} errno {errno}"));
+                assert!(fault.hits() > 0);
+                check(err, errno, "O_DIRECT write failed", &path);
+                let left = std::fs::read(&path).unwrap();
+                assert!(left != data.as_ref(), "the object was written anyway");
+            }
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_get_or_get_range_returns_the_os_error() {
+    let Some(dir) = odirect_dir() else { return };
+    let store = store();
+    let path = dir.path().join("get.bin");
+    std::fs::write(&path, pattern(3 * MIB + 7)).unwrap();
+    for errno in ERRNOS {
+        for op in [Op::Open, Op::Read] {
+            let fault = arm(&path, op, At::Any, Action::Fail(errno));
+            let err = store.get(&uri(&path)).await.expect_err("get");
+            check(err, errno, "O_DIRECT read failed", &path);
+            for (offset, length) in [(0, None), (100, Some(5000)), (4096, Some(u64::MAX))] {
+                let err = store
+                    .get_range(&uri(&path), offset, length)
+                    .await
+                    .expect_err("get_range");
+                check(err, errno, "O_DIRECT range read failed", &path);
+            }
+            assert!(fault.hits() > 0);
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_range_engine_download_returns_the_os_error() {
+    let Some(dir) = odirect_dir() else { return };
+    let store = range_engine_store();
+    let path = dir.path().join("engine.bin");
+    let data = pattern(5 * MIB + 7);
+    std::fs::write(&path, &data).unwrap();
+    assert_eq!(store.get(&uri(&path)).await.unwrap().as_ref(), &data[..]);
+    for errno in ERRNOS {
+        // Every range fails; only one range in the middle fails.
+        for (op, at) in [
+            (Op::Open, At::Any),
+            (Op::Read, At::Any),
+            (Op::Read, At::From(2 * MIB as u64)),
+        ] {
+            let fault = arm(&path, op, at, Action::Fail(errno));
+            let err = store.get(&uri(&path)).await.expect_err("range engine");
+            assert!(fault.hits() > 0);
+            check(err, errno, "O_DIRECT range read failed", &path);
+        }
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_failed_get_into_returns_the_os_error() {
+    let Some(dir) = odirect_dir() else { return };
+    let store = store();
+    let len = CHUNK + 3 * MIB + 7;
+    let path = dir.path().join("into.bin");
+    std::fs::write(&path, pattern(len)).unwrap();
+    let mut back = vec![0u8; len + 2 * PAGE];
+    let aligned = back.as_ptr().align_offset(PAGE);
+    for errno in ERRNOS {
+        // At the open, at the first read, and in the middle of the file.
+        for (op, at, what) in [
+            (Op::Open, At::Any, "O_DIRECT open failed"),
+            (Op::Read, At::Any, "O_DIRECT read failed"),
+            (Op::Read, At::From(CHUNK as u64), "O_DIRECT read failed"),
+        ] {
+            for off in [aligned, aligned + 1] {
+                let fault = arm(&path, op, at, Action::Fail(errno));
+                let err = store
+                    .get_into(
+                        &uri(&path),
+                        &mut back[off..off + len],
+                        &ReceiveProgress::new(),
+                    )
+                    .await
+                    .expect_err("get_into");
+                assert!(fault.hits() > 0);
+                check(err, errno, what, &path);
+            }
+        }
+    }
+}
+
+/// The OS itself refusing, with nothing injected: a file and a directory without permission.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_transfer_the_os_refuses_is_an_error() {
+    use std::os::unix::fs::PermissionsExt;
+    let Some(dir) = odirect_dir() else { return };
+    let locked = dir.path().join("locked");
+    std::fs::create_dir(&locked).unwrap();
+    let path = locked.join("f.bin");
+    std::fs::write(&path, pattern(PAGE + 5)).unwrap();
+    let mode = |p: &Path, m| {
+        std::fs::set_permissions(p, std::fs::Permissions::from_mode(m)).unwrap();
+    };
+    mode(&path, 0o000);
+    mode(&locked, 0o500);
+    if std::fs::File::open(&path).is_ok() {
+        mode(&locked, 0o700);
+        crate::test_env::skip("running as root: permissions refuse nothing");
+        return;
+    }
+    let store = store();
+    let new = locked.join("new.bin");
+    let put = store.put(&uri(&new), Bytes::from(pattern(100))).await;
+    let get = store.get(&uri(&path)).await;
+    let range = store.get_range(&uri(&path), 1, Some(100)).await;
+    let mut dst = vec![0u8; PAGE + 5];
+    let into = store
+        .get_into(&uri(&path), &mut dst, &ReceiveProgress::new())
+        .await;
+    mode(&locked, 0o700);
+    check(
+        put.unwrap_err(),
+        libc::EACCES,
+        "O_DIRECT write failed",
+        &new,
+    );
+    check(
+        get.unwrap_err(),
+        libc::EACCES,
+        "O_DIRECT read failed",
+        &path,
+    );
+    check(
+        range.unwrap_err(),
+        libc::EACCES,
+        "O_DIRECT range read failed",
+        &path,
+    );
+    check(
+        into.unwrap_err(),
+        libc::EACCES,
+        "O_DIRECT open failed",
+        &path,
+    );
+}
+
+/// `get_range` on `direct://` answers as `file://` does, for every offset and length around the
+/// end of the file and up to `u64::MAX`, with and without the buffer pool.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn get_range_matches_file_uri_at_every_edge() {
+    let Some(dir) = odirect_dir() else { return };
+    let file = FileSystemObjectStore::new();
+    let pooled = store();
+    let unpooled = ConfigurableFileSystemObjectStore::new(FileSystemConfig {
+        buffer_pool: None,
+        ..FileSystemConfig::direct_io()
+    });
+    // A pool whose buffers are smaller than the larger ranges.
+    let small_pool = ConfigurableFileSystemObjectStore::new(FileSystemConfig {
+        buffer_pool: Some(
+            BufferPoolConfig {
+                capacity: 2,
+                buffer_size: 64 * 1024,
+                alignment: PAGE,
+            }
+            .build()
+            .unwrap(),
+        ),
+        ..FileSystemConfig::direct_io()
+    });
+    for size in [0usize, 1, 4095, 4096, 4097, 3 * MIB + 77] {
+        let path = dir.path().join(format!("parity-{size}"));
+        std::fs::write(&path, pattern(size)).unwrap();
+        let s = size as u64;
+        let offsets = [
+            0,
+            1,
+            100,
+            4095,
+            4096,
+            4097,
+            s.saturating_sub(1),
+            s,
+            s + 1,
+            s + (1 << 30),
+            u64::MAX - 1,
+            u64::MAX,
+        ];
+        let lengths = [
+            None,
+            Some(0),
+            Some(1),
+            Some(4096),
+            Some(s),
+            Some(s + 1),
+            Some(1 << 40),
+            Some(u64::MAX - 1),
+            Some(u64::MAX),
+        ];
+        for offset in offsets {
+            for length in lengths {
+                let want = file
+                    .get_range(&format!("file://{}", path.display()), offset, length)
+                    .await
+                    .unwrap_or_else(|e| panic!("file {size} {offset} {length:?}: {e:#}"));
+                for (name, direct) in [
+                    ("pooled", &pooled),
+                    ("unpooled", &unpooled),
+                    ("small pool", &small_pool),
+                ] {
+                    let got = direct
+                        .get_range(&uri(&path), offset, length)
+                        .await
+                        .unwrap_or_else(|e| panic!("{name} {size} {offset} {length:?}: {e:#}"));
+                    assert!(
+                        got == want,
+                        "{name} {size} {offset} {length:?}: {} != {}",
+                        got.len(),
+                        want.len()
+                    );
+                }
+            }
+        }
+    }
+    let missing = dir.path().join("missing");
+    let file_err = file
+        .get_range(&format!("file://{}", missing.display()), 0, None)
+        .await
+        .unwrap_err();
+    let direct_err = pooled.get_range(&uri(&missing), 0, None).await.unwrap_err();
+    assert_eq!(file_err.to_string(), direct_err.to_string());
+    assert_eq!(direct_io_counters().get_fallbacks, 0);
+}
+
+/// A file that shrinks while it is read is an error; one that grows gives the bytes it had.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_file_that_changes_size_mid_read_never_gives_wrong_bytes() {
+    let Some(dir) = odirect_dir() else { return };
+    let path = dir.path().join("changes.bin");
+    let len = 3 * MIB + 9;
+    let data = pattern(len);
+    let store = store();
+    let write = || std::fs::write(&path, &data).unwrap();
+    let mut back = vec![0u8; len + PAGE];
+    let off = back.as_ptr().align_offset(PAGE);
+    for new_len in [MIB as u64 + 3, 8 * MIB as u64] {
+        let shrinks = new_len < len as u64;
+        let fault = || arm(&path, Op::Read, At::Any, Action::SetLen(new_len));
+        write();
+        let got = {
+            let _f = fault();
+            store.get(&uri(&path)).await
+        };
+        assert_eq!(got.is_err(), shrinks, "get {new_len}");
+        assert!(got.map_or(true, |b| b.as_ref() == &data[..]));
+        write();
+        let got = {
+            let _f = fault();
+            store.get_range(&uri(&path), 100, None).await
+        };
+        assert_eq!(got.is_err(), shrinks, "get_range {new_len}");
+        assert!(got.map_or(true, |b| b.as_ref() == &data[100..]));
+        write();
+        let got = {
+            let _f = fault();
+            store
+                .get_into(
+                    &uri(&path),
+                    &mut back[off..off + len],
+                    &ReceiveProgress::new(),
+                )
+                .await
+        };
+        // `get_into` promises the whole file as it was: a change either way is an error.
+        got.expect_err("get_into");
+    }
+}
