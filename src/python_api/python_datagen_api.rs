@@ -11,13 +11,12 @@
 use pyo3::buffer::PyBuffer;
 use pyo3::prelude::*;
 
-use dgen_data::{
-    generate_data as dgen_generate_data, DataBuffer, DataGenerator, GeneratorConfig, NumaMode,
-};
+use dgen_data::{DataGenerator, GeneratorConfig, NumaMode};
 
 use super::python_core_api::{py_err, PyBytesView};
-use crate::data_gen_alt::try_generate_data_with_config;
+use crate::data_gen_alt::{generate_into, try_generate_data_with_config};
 use crate::hardware::{recommended_data_gen_threads, total_cpus};
+use crate::memory::check_caller_buffer;
 
 // =============================================================================
 // Simple API - Single-call data generation
@@ -125,8 +124,13 @@ fn generate_data_with_threads(
 
 /// Generate data directly into existing Python buffer (ZERO-COPY WRITE)
 ///
+/// The data is written where the buffer is: s3dlio makes no buffer of its own and no copy.
+/// A buffer that does not start on a page is filled all the same, and reported once per process
+/// (a later `direct://` transfer of it needs a copy).
+///
 /// # Arguments
-/// * `buffer` - Pre-allocated Python buffer (bytearray, memoryview, numpy array, etc.)
+/// * `buffer` - Writable, C-contiguous byte buffer (`s3dlio.aligned_buffer(size)` starts on a
+///   page; `bytearray` and NumPy `uint8` memory work too)
 /// * `dedup` - Deduplication factor
 /// * `compress` - Compression factor
 /// * `threads` - Number of threads (None = default)
@@ -137,16 +141,10 @@ fn generate_data_with_threads(
 /// # Example
 /// ```python
 /// import s3dlio
-/// import numpy as np
 ///
-/// # Pre-allocate buffer
-/// buf = bytearray(1024 * 1024)
+/// buf = s3dlio.aligned_buffer(1024 * 1024)
 /// nbytes = s3dlio.generate_into_buffer(buf)
-/// print(f"Wrote {nbytes} bytes directly into buffer")
-///
-/// # Works with NumPy arrays too
-/// arr = np.zeros(1024 * 1024, dtype=np.uint8)
-/// s3dlio.generate_into_buffer(arr)
+/// s3dlio.put_bytes("direct:///mnt/data/obj", buf)
 /// ```
 #[pyfunction]
 #[pyo3(signature = (buffer, dedup=1, compress=1, threads=None))]
@@ -174,28 +172,25 @@ fn generate_into_buffer(
     }
 
     let size = buf.len_bytes();
-    let num_threads = threads.unwrap_or_else(|| recommended_data_gen_threads(None, None));
-
-    // Generate data directly into DataBuffer (NO intermediate bytes::Bytes conversion!)
-    let data_buffer: DataBuffer = py.detach(|| {
-        let config = GeneratorConfig {
-            size,
-            dedup_factor: dedup,
-            compress_factor: compress,
-            numa_mode: NumaMode::Auto,
-            max_threads: Some(num_threads),
-            numa_node: None,
-            block_size: None,
-            seed: None,
-        };
-        crate::s3_client::with_rayon_pool(|| dgen_generate_data(config))
-    });
-
-    // Write into buffer (single copy only - can't avoid this since user provided the buffer)
-    unsafe {
-        let dst_ptr = buf.buf_ptr() as *mut u8;
-        std::ptr::copy_nonoverlapping(data_buffer.as_ptr(), dst_ptr, size);
+    if size == 0 {
+        return Ok(0);
     }
+    let num_threads = threads.unwrap_or_else(|| recommended_data_gen_threads(None, None));
+    check_caller_buffer(buf.buf_ptr() as *const u8, size, "generate_into_buffer");
+
+    // The generator writes straight into the caller's memory: no buffer of our own, no copy.
+    //
+    // Sound because: `buf` holds the buffer export for the whole call, so the memory can be
+    // neither freed, moved nor resized; it is writable and contiguous (checked above); the
+    // slice is the only Rust reference to it; and every bit pattern is a valid `u8`. Python
+    // code that reads or writes the buffer from another thread during the call races with it,
+    // as with any call that fills a buffer with the GIL released.
+    let address = buf.buf_ptr() as usize;
+    py.detach(|| {
+        // SAFETY: see above; `size > 0`, so the pointer is not null.
+        let out = unsafe { std::slice::from_raw_parts_mut(address as *mut u8, size) };
+        generate_into(generator_config(size, dedup, compress, num_threads), out);
+    });
 
     Ok(size)
 }
