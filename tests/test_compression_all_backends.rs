@@ -72,6 +72,7 @@ async fn test_directio_compression() -> Result<()> {
         enable_range_engine: false,
         range_engine: Default::default(),
         buffer_pool: None,
+        ..Default::default()
     };
 
     // Test with compression

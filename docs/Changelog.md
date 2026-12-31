@@ -17,6 +17,8 @@ existing changes its signature.
 the source of `put`, the destination of `get_into`, and `generate_into_buffer`. New in Rust:
 `memory::UnalignedPolicy`, `memory::UnalignedBuffer`, `FileSystemConfig::unaligned_buffers` (code that builds that
 struct field by field must add it or use `..Default::default()`).
+- Rust: `file_store_direct::FileSystemConfig` (`DirectFileSystemConfig`) has a new field, `unaligned_buffers`. Code that lists all fields needs it, or
+  `..Default::default()`.
 
 ### Changed — `direct://` range reads and the range engine copy nothing (#312)
 
