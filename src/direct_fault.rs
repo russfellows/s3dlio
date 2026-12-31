@@ -27,8 +27,10 @@ pub(crate) enum Op {
 pub(crate) enum Action {
     /// Fail with this errno.
     Fail(i32),
-    /// Report at most this many bytes of a read, once: a short read.
+    /// Report at most this many bytes of a call, once: a short read or write.
     Cap(usize),
+    /// The same, for every call.
+    CapEvery(usize),
     /// Set the file's length, once, before the call: a file that shrinks or grows mid-transfer.
     SetLen(u64),
 }
@@ -133,6 +135,7 @@ pub(crate) fn on_io(file: &File, op: Op, offset: u64, len: usize) -> io::Result<
                 .open(&fault.path)?
                 .set_len(new_len)?,
             Action::Cap(cap) if first => len = len.min(cap),
+            Action::CapEvery(cap) => len = len.min(cap),
             Action::Cap(_) | Action::SetLen(_) => {}
         }
     }

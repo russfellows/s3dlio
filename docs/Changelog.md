@@ -48,6 +48,8 @@ What a caller sees:
 
 What the fallback had hidden now works with O_DIRECT:
 
+- A full disk is `ENOSPC`, also when the direct write comes back short off a page boundary: the write goes on from
+  the boundary before, and the kernel says why it stops.
 - `get_range` answers as on `file://` for an offset or length past the end of the file (up to `u64::MAX`), and a file
   that shrinks while it is read is an error, not short data.
 - A read that ends off a page boundary at the end of a file is not repeated from there.

@@ -409,21 +409,42 @@ fn sync_file(file: &std::fs::File) -> std::io::Result<()> {
     file.sync_all()
 }
 
-/// Write all of `buf` to an O_DIRECT file at `offset`. Every call, including one that resumes
-/// after a short write, passes [`check_direct_alignment`].
+/// Write all of `buf` to an O_DIRECT file at `offset`. Every call passes
+/// [`check_direct_alignment`].
+///
+/// A short write that stops off a page boundary goes on from the boundary before it, writing that
+/// page again from the same memory, so that the kernel gives its own error (ENOSPC on a full
+/// disk) or completes the write. Two such writes in a row that gain no page are an error.
 #[cfg(unix)]
 fn write_all_at(file: &std::fs::File, buf: &[u8], offset: u64) -> std::io::Result<()> {
     use std::os::unix::fs::FileExt;
-    #[cfg(test)]
-    crate::direct_fault::on_io(file, crate::direct_fault::Op::Write, offset, buf.len())?;
+    let page = system_page_size();
     let mut done = 0;
+    // Where a short write has already gained nothing once.
+    let mut stuck_at = None;
     while done < buf.len() {
         let rest = &buf[done..];
         let at = offset + done as u64;
         check_direct_alignment(rest.as_ptr() as usize, rest.len(), at)?;
-        match file.write_at(rest, at) {
+        #[cfg(test)]
+        let most =
+            crate::direct_fault::on_io(file, crate::direct_fault::Op::Write, at, rest.len())?;
+        let written = file.write_at(rest, at);
+        #[cfg(test)]
+        let written = written.map(|n| n.min(most));
+        match written {
             Ok(0) => return Err(std::io::ErrorKind::WriteZero.into()),
-            Ok(n) => done += n,
+            Ok(n) if n == rest.len() => done += n,
+            Ok(n) => {
+                let next = round_down(done + n, page);
+                if next == done && stuck_at.replace(done) == Some(done) {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::WriteZero,
+                        format!("O_DIRECT write made no progress at byte {at}"),
+                    ));
+                }
+                done = next;
+            }
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
             Err(e) => return Err(e),
         }

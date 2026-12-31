@@ -449,7 +449,8 @@ async fn a_short_read_in_the_middle_of_a_file_is_an_error() {
     let fault = || arm(&path, Op::Read, At::Any, Action::Cap(1000));
     let stopped = |err: anyhow::Error| {
         let text = format!("{err:#}");
-        assert!(text.contains("stopped at byte 1000"), "{text}");
+        // Which of the parallel reads was shortened is not fixed, so no offset here.
+        assert!(text.contains("O_DIRECT read stopped at byte"), "{text}");
     };
 
     {
@@ -618,4 +619,96 @@ async fn the_o_direct_probe_answers_yes_where_o_direct_works() {
         .collect();
     left.sort();
     assert_eq!(left, [".test_direct_io", "probe"]);
+}
+
+/// A full disk is a normal event. A direct write that comes back short off a page boundary goes
+/// on from the page before, so the caller gets the kernel's ENOSPC, or a complete object.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_short_write_goes_on_from_a_page_boundary() {
+    let Some(dir) = odirect_dir() else { return };
+    let store = store();
+    let path = dir.path().join("short-write.bin");
+    let stop = 4 * PAGE;
+    let short = || arm(&path, Op::Write, At::Any, Action::Cap(stop + 512));
+    let full = || {
+        arm(
+            &path,
+            Op::Write,
+            At::From(stop as u64),
+            Action::Fail(libc::ENOSPC),
+        )
+    };
+    let mut aligned = AlignedBuf::new_zeroed(2 * MIB, PAGE).unwrap();
+    aligned.as_mut_slice().copy_from_slice(&pattern(2 * MIB));
+    // Private bounce buffer, pooled buffers, straight from an aligned source.
+    let payloads = [
+        Bytes::from(pattern(60 * 1024 + 7)),
+        Bytes::from(pattern(3 * MIB + 7)).slice(1..),
+        Bytes::from_owner(AlignedBytes {
+            buf: aligned,
+            start: 0,
+            len: 2 * MIB,
+        }),
+    ];
+    for (i, data) in payloads.iter().enumerate() {
+        std::fs::write(&path, b"").unwrap();
+        {
+            let (_s, f) = (short(), full());
+            let err = store
+                .put(&uri(&path), data.clone())
+                .await
+                .expect_err("full");
+            assert!(f.hits() > 0, "{i}: not resumed");
+            check(err, libc::ENOSPC, "O_DIRECT write failed", &path);
+        }
+        let _s = short();
+        store
+            .put(&uri(&path), data.clone())
+            .await
+            .expect("complete");
+        assert!(std::fs::read(&path).unwrap() == data.as_ref(), "{i}");
+    }
+
+    // The streaming writer, through its staging buffer and straight from the caller.
+    let data = pattern(3 * MIB + 7);
+    for full_disk in [true, false] {
+        let mut writer = store.get_writer(&uri(&path)).await.unwrap();
+        let _s = short();
+        let _f = full_disk.then(full);
+        let mut written = writer.write_chunk(&data[..1000]).await;
+        if written.is_ok() {
+            written = writer.write_chunk(&data[1000..]).await;
+        }
+        if written.is_ok() {
+            written = writer.finalize().await;
+        }
+        match written {
+            Err(e) => {
+                assert!(full_disk, "{e:#}");
+                assert_eq!(errno_of(&e), Some(libc::ENOSPC), "{e:#}");
+            }
+            Ok(()) => {
+                assert!(!full_disk);
+                assert!(std::fs::read(&path).unwrap() == data);
+            }
+        }
+    }
+}
+
+/// A write that keeps stopping inside the same page is an error, not a loop.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_write_that_makes_no_progress_is_an_error() {
+    let Some(dir) = odirect_dir() else { return };
+    let path = dir.path().join("stuck.bin");
+    std::fs::write(&path, b"").unwrap();
+    let fault = arm(&path, Op::Write, At::Any, Action::CapEvery(512));
+    let err = tokio::time::timeout(
+        std::time::Duration::from_secs(20),
+        store().put(&uri(&path), Bytes::from(pattern(MIB))),
+    )
+    .await
+    .expect("no loop")
+    .expect_err("no progress");
+    assert!(format!("{err:#}").contains("no progress"), "{err:#}");
+    assert_eq!(fault.hits(), 2, "tried once more, then gave up");
 }
