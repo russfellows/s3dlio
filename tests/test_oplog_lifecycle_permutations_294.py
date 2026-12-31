@@ -886,8 +886,14 @@ def test_16a_forked_child_cannot_hang_or_corrupt_the_parents_log(tmp_path, mode)
 
 
 def test_16b_fork_while_another_thread_uses_the_oplog_never_deadlocks(tmp_path, mode):
+    # Six threads that never sleep fight the main thread for the GIL. At the default switch
+    # interval (5 ms) the main thread waited up to a second per fork on some CI machines, and the
+    # whole scenario ran into its time limit with no child stuck. A short interval keeps the
+    # threads just as busy and gives the main thread its turn.
     run(
         """
+        GIL_SWITCH_INTERVAL_S = 0.0002
+        sys.setswitchinterval(GIL_SWITCH_INTERVAL_S)
         f = T + "/f.bin"
         s3dlio.init_op_log(T + "/a.tsv.zst")
         stop = threading.Event()

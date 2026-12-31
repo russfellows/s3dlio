@@ -161,6 +161,8 @@ gone. `create_async_loader()` remains the loader to use.
   modules behind that are bound to its stand-in for `torch` (#305).
 - `host_form_store_creation_from_global_worker_does_not_deadlock` takes the lock of the tests that change environment variables: now and
   then another test removed the credentials it had just set.
+- `test_16b_fork_while_another_thread_uses_the_oplog_never_deadlocks` no longer depends on how soon the main thread gets the GIL. On some
+  CI machines it took minutes and now and then passed its time limit, although nothing was stuck; now it takes a second.
 
 ### Speed against 0.10.4
 
