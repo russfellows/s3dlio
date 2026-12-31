@@ -83,6 +83,7 @@ async fn test_directio_range_engine_custom_config() -> Result<()> {
             ..Default::default()
         },
         buffer_pool: None,
+        ..Default::default()
     };
 
     let store = ConfigurableFileSystemObjectStore::with_config(config);

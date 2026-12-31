@@ -3,6 +3,7 @@
 //
 // Own process: it installs the global tracing subscriber.
 
+use s3dlio::memory::UnalignedPolicy;
 use std::io::Write;
 use std::sync::{Arc, Mutex};
 
@@ -35,8 +36,10 @@ fn an_unaligned_caller_buffer_is_reported_exactly_once() {
     };
 
     let buffer = s3dlio::data_gen_alt::generate_controlled_data_alt(1 << 16, 1, 1, None);
-    let check =
-        |offset: usize| s3dlio::memory::check_caller_buffer(buffer[offset..].as_ptr(), 100, "test");
+    let check = |offset: usize| {
+        let start = buffer[offset..].as_ptr();
+        s3dlio::memory::check_caller_buffer(start, 100, "test", UnalignedPolicy::Warn).unwrap()
+    };
     for _ in 0..100 {
         assert!(check(0));
     }
