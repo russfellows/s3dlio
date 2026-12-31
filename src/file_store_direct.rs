@@ -4,7 +4,10 @@
 // SPDX-FileCopyrightText: 2025 Russ Fellows <russ.fellows@gmail.com>
 
 use crate::checksum::Crc32c;
-use crate::memory::{page_size, AlignedAllocError, AlignedBuf, BufferPool, BufferPoolConfig};
+use crate::memory::{
+    check_caller_buffer, page_size, AlignedAllocError, AlignedBuf, BufferPool, BufferPoolConfig,
+    UnalignedPolicy,
+};
 use crate::object_store::WriterOptions;
 use crate::range_engine_generic::{RangeEngine, RangeEngineConfig};
 use crate::runtime_support::blocking_io;
@@ -61,6 +64,9 @@ pub struct FileSystemConfig {
     /// value only to get that behaviour back on purpose. An empty object never needs a data
     /// transfer, so it is created with an ordinary write whatever this value is.
     pub min_io_size: usize,
+    /// What `direct://` does with a source of `put`, or a destination of `get_into`, that does
+    /// not start on a page. The constructors take it from `S3DLIO_DIRECT_IO_UNALIGNED`.
+    pub unaligned_buffers: UnalignedPolicy,
     /// Enable O_SYNC for synchronous writes
     pub sync_writes: bool,
     /// Enable concurrent range downloads for large files
@@ -82,6 +88,7 @@ impl Default for FileSystemConfig {
             direct_io: false,
             alignment: page_size,
             min_io_size: 0,
+            unaligned_buffers: UnalignedPolicy::from_env(),
             sync_writes: false,
             enable_range_engine: false, // Disabled by default due to O_DIRECT seek overhead (v0.9.6+)
             range_engine: RangeEngineConfig {
@@ -112,6 +119,7 @@ impl FileSystemConfig {
             direct_io: true,
             alignment: page_size,
             min_io_size: 0,
+            unaligned_buffers: UnalignedPolicy::from_env(),
             sync_writes: false,
             enable_range_engine: false, // Disabled by default due to O_DIRECT seek overhead (v0.9.6+)
             // DirectIO: higher threshold (16MB), lower concurrency (16)
@@ -142,6 +150,7 @@ impl FileSystemConfig {
             direct_io: true,
             alignment: page_size,
             min_io_size: 0,
+            unaligned_buffers: UnalignedPolicy::from_env(),
             sync_writes: true,          // Ensure data hits storage
             enable_range_engine: false, // Disabled by default due to O_DIRECT seek overhead (v0.9.6+)
             // High performance: same as direct_io
@@ -1718,6 +1727,23 @@ impl ConfigurableFileSystemObjectStore {
         }
     }
 
+    /// Apply [`FileSystemConfig::unaligned_buffers`] to memory the caller handed to `what`, before
+    /// any I/O. Returns whether the transfer copies because that memory is unaligned: `None` for
+    /// a store without `direct_io`, which has no such rule.
+    fn check_caller_memory(
+        &self,
+        ptr: *const u8,
+        len: usize,
+        what: &'static str,
+    ) -> Result<Option<bool>> {
+        if !self.config.direct_io {
+            return Ok(None);
+        }
+        let aligned = check_caller_buffer(ptr, len, what, self.config.unaligned_buffers)?;
+        // A transfer below `min_io_size` is buffered, where alignment costs nothing.
+        Ok(Some(!aligned && len >= self.config.min_io_size))
+    }
+
     /// Read a range: with O_DIRECT when configured, and then only with O_DIRECT (#318).
     async fn read_range_direct(
         &self,
@@ -2176,6 +2202,7 @@ impl ObjectStore for ConfigurableFileSystemObjectStore {
             uri,
             dst.len()
         );
+        self.check_caller_memory(dst.as_ptr(), dst.len(), "get_into")?;
         let spec = crate::file_get_into::LocalRead {
             path: &path,
             provider: crate::file_get_into::provider_of(uri),
@@ -2233,6 +2260,7 @@ impl ObjectStore for ConfigurableFileSystemObjectStore {
             data.len()
         );
 
+        self.check_caller_memory(data.as_ptr(), data.len(), "put")?;
         // Bytes→&[u8] via .as_ref() is zero-copy (just returns pointer to Arc'd buffer)
         self.write_file_direct(&path, data).await
     }

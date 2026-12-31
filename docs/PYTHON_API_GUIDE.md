@@ -799,7 +799,9 @@ s3dlio.is_page_aligned(memoryview(buf)[1:])    # False
 * `aligned_buffer(size)` has the buffer protocol (`memoryview(buf)`, `np.frombuffer(buf, np.uint8)`); the memory
   lives as long as the object or any view of it. `MemoryError` when the size cannot be had.
 * `generate_into_buffer()` writes straight into any writable, C-contiguous byte buffer. One that does not start on
-  a page is filled all the same, and s3dlio logs one warning per process.
+  a page is filled all the same, and s3dlio logs one warning per process. `S3DLIO_DIRECT_IO_UNALIGNED` = `allow`
+  silences it, `error` refuses such buffers (here `ValueError`; also for unaligned `direct://` sources and
+  `get_into_async` destinations).
 * `is_page_aligned(obj)` takes anything with the buffer protocol, read-only too. An empty buffer is aligned; a
   non-contiguous one (a strided view) is not; `TypeError` for other objects.
 * Rust: `s3dlio::memory::is_page_aligned(&[u8])`, and `s3dlio::PageAligned<T>` (for `Bytes`, `&[u8]`,

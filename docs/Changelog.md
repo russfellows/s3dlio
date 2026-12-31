@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+### Added — `S3DLIO_DIRECT_IO_UNALIGNED`: what `direct://` does with unaligned caller memory
+
+`warn` (default: use it, copy it, say so once per process), `allow`, or `error` (refuse before any I/O). It covers
+the source of `put`, the destination of `get_into`, and `generate_into_buffer`. New in Rust:
+`memory::UnalignedPolicy`, `memory::UnalignedBuffer`, `FileSystemConfig::unaligned_buffers` (code that builds that
+struct field by field must add it or use `..Default::default()`).
+
 ### Changed — `direct://` range reads and the range engine copy nothing (#312)
 
 - The range engine reads each range straight into the result; before, every byte was copied once from a read buffer.
