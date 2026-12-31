@@ -89,7 +89,7 @@ fn resident_pages(path: &Path) -> usize {
 /// only be the last, partly used page. ext4 leaves nothing.
 fn only_the_truncated_page_is_cached(path: &Path, len: usize) -> bool {
     let pages = resident(path);
-    let allowed = usize::from(len % PAGE != 0);
+    let allowed = usize::from(!len.is_multiple_of(PAGE));
     pages.iter().rev().skip(allowed).all(|cached| !cached)
 }
 
