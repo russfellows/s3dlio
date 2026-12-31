@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/russfellows/s3dlio/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/russfellows/s3dlio/actions/workflows/ci.yml)
 [![Rust Tests](https://img.shields.io/badge/rust%20tests-2067-brightgreen)](docs/Changelog.md)
-[![Version](https://img.shields.io/badge/version-0.10.4-blue)](https://github.com/russfellows/s3dlio/releases)
+[![Version](https://img.shields.io/badge/version-0.11.0-blue)](https://github.com/russfellows/s3dlio/releases)
 [![PyPI](https://img.shields.io/pypi/v/s3dlio)](https://pypi.org/project/s3dlio/)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
 [![Rust](https://img.shields.io/badge/rust-1.94.1%2B-orange)](https://www.rust-lang.org)
@@ -14,6 +14,7 @@ Full-backend builds support the stable Azure Blob Storage Rust SDK 1.x API (1.1)
 
 ## Recent Releases
 
+- **v0.11.0** — `direct://` does direct I/O or returns the error, and never falls back to buffered I/O (#318). All generated data comes from [dgen-data](https://crates.io/crates/dgen-data): it does not compress unless asked to, and differs for every object. Every buffer of s3dlio starts on a page, with fewer copies (#312). Fixes for `s3-cli list` (#319) and the DLIO adapters (#321).
 - **v0.10.4** — Bug fixes and safeguards: `AWS_S3_ADDRESSING_STYLE` (virtual-hosted style) applies to every S3 request (#315), a recursive delete needs `--force` or a `*` (#227, behavior change), Python `create_direct_filesystem_writer` uses O_DIRECT (#311)
 - **v0.10.2** — Bug fixes: every `direct://` byte goes through O_DIRECT (small objects and stream tails), a failed multipart upload is aborted before the error returns, correct `compressed_bytes` on every backend (#296, #309, #225, #299) — [PR #310](https://github.com/russfellows/s3dlio/pull/310)
 - **v0.10.1** — Bug fixes: fork safety, Python exit crashes/aborts, stalled pooled connections, `LocalSet` sync wrappers, op-log restart, `get_into`/`head` for `file://` and `direct://` (#294, #295, #267, #276, #297, #298, #300, #302, #303, #304) — [PR #308](https://github.com/russfellows/s3dlio/pull/308)

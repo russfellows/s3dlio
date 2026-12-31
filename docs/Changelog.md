@@ -1,6 +1,9 @@
 # s3dlio Changelog
 
-## Unreleased
+## Version 0.11.0 — unreleased — `direct://` does direct I/O or returns the error (#318, behavior change); generated data is random and differs for every object; every buffer starts on a page (#312)
+
+**Read this before you update.** `direct://` no longer falls back to buffered I/O. The same seed gives other data than before. `put()` makes data
+for every object, so it needs memory for `max_in_flight` objects. A few public Rust constants of the old data generators are gone.
 
 ### Changed — every buffer s3dlio allocates for data starts on a page (#312, first part)
 
