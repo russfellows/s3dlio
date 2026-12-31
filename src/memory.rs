@@ -695,7 +695,12 @@ pub fn check_caller_buffer(
 }
 
 mod sealed {
-    pub trait Sealed {}
+    pub trait Sealed {
+        /// Where the memory starts and how long it is, without reading or writing it: a slice
+        /// of an `AlignedBuf` zero-fills one that is not yet declared initialised, losing what
+        /// was written through the raw pointer.
+        fn extent(&self) -> (*const u8, usize);
+    }
 }
 
 /// The buffer types that [`PageAligned`] can hold: ones that give the same memory on every
@@ -708,7 +713,11 @@ pub trait PageSource: sealed::Sealed {
 
 macro_rules! page_sources {
     ($($t:ty),+) => {$(
-        impl sealed::Sealed for $t {}
+        impl sealed::Sealed for $t {
+            fn extent(&self) -> (*const u8, usize) {
+                (self.as_ptr(), self.len())
+            }
+        }
         impl PageSource for $t {
             fn source_bytes(&self) -> &[u8] {
                 self.as_ref()
@@ -725,7 +734,11 @@ macro_rules! page_sources {
 
 page_sources!(Bytes, Vec<u8>);
 
-impl sealed::Sealed for &[u8] {}
+impl sealed::Sealed for &[u8] {
+    fn extent(&self) -> (*const u8, usize) {
+        (self.as_ptr(), self.len())
+    }
+}
 impl PageSource for &[u8] {
     fn source_bytes(&self) -> &[u8] {
         self
@@ -737,7 +750,11 @@ impl<'a> TryFrom<&'a [u8]> for PageAligned<&'a [u8]> {
         PageAligned::check(buffer)
     }
 }
-impl sealed::Sealed for &mut [u8] {}
+impl sealed::Sealed for &mut [u8] {
+    fn extent(&self) -> (*const u8, usize) {
+        (self.as_ptr(), self.len())
+    }
+}
 impl PageSource for &mut [u8] {
     fn source_bytes(&self) -> &[u8] {
         self
@@ -752,7 +769,11 @@ impl<'a> TryFrom<&'a mut [u8]> for PageAligned<&'a mut [u8]> {
 
 // An `AlignedBuf` (and so a `PooledBuf`) may have been made with an alignment below the page
 // size, so these are checked too; with `align >= page_size()` the check cannot fail.
-impl sealed::Sealed for AlignedBuf {}
+impl sealed::Sealed for AlignedBuf {
+    fn extent(&self) -> (*const u8, usize) {
+        (self.as_ptr(), self.len())
+    }
+}
 impl PageSource for AlignedBuf {
     fn source_bytes(&self) -> &[u8] {
         self.as_slice()
@@ -764,7 +785,11 @@ impl TryFrom<AlignedBuf> for PageAligned<AlignedBuf> {
         PageAligned::check(buffer)
     }
 }
-impl sealed::Sealed for PooledBuf {}
+impl sealed::Sealed for PooledBuf {
+    fn extent(&self) -> (*const u8, usize) {
+        (self.as_ptr(), self.len())
+    }
+}
 impl PageSource for PooledBuf {
     fn source_bytes(&self) -> &[u8] {
         self.as_slice()
@@ -812,11 +837,11 @@ pub struct PageAligned<T: PageSource>(T);
 
 impl<T: PageSource> PageAligned<T> {
     fn check(buffer: T) -> Result<Self, NotPageAligned<T>> {
-        let bytes = buffer.source_bytes();
-        if is_page_aligned(bytes) {
+        let (ptr, len) = buffer.extent();
+        if len == 0 || address_is_page_aligned(ptr) {
             Ok(Self(buffer))
         } else {
-            let offset = bytes.as_ptr() as usize % page_size();
+            let offset = ptr as usize % page_size();
             Err(NotPageAligned {
                 offset,
                 page_size: page_size(),
