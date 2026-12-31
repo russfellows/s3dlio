@@ -404,6 +404,15 @@ fn empty_key_error(uri: &str, operation: &str) -> anyhow::Error {
     )
 }
 
+/// What a transfer says about itself afterwards. More may be added.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct TransferReport {
+    /// Whether s3dlio copied the data because the caller's memory did not start on a page (a
+    /// last partial block of aligned memory does not count). `None`: this store does not say.
+    pub copied_because_unaligned: Option<bool>,
+}
+
 #[async_trait]
 pub trait ObjectStore: Send + Sync {
     /// Get entire object into memory.
@@ -427,6 +436,13 @@ pub trait ObjectStore: Send + Sync {
     /// does), apart from a last partial block; other memory is copied once through an aligned
     /// bounce buffer.
     async fn put(&self, uri: &str, data: Bytes) -> Result<()>;
+
+    /// [`put`](Self::put), with a [`TransferReport`]. `direct://` fills it in; the default says
+    /// "unknown". A store that wraps another one passes this through.
+    async fn put_with_report(&self, uri: &str, data: Bytes) -> Result<TransferReport> {
+        self.put(uri, data).await?;
+        Ok(TransferReport::default())
+    }
 
     /// Put via multipart semantics (or an equivalent high-throughput path).
     ///

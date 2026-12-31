@@ -70,6 +70,10 @@ pub const ENV_DIRECT_IO_BOUNCE_PAIRS: &str = "S3DLIO_DIRECT_IO_BOUNCE_PAIRS_PER_
 /// memory of one buffer per concurrent request beyond the pool, counted in `bounce_stats()`).
 pub const ENV_DIRECT_IO_BOUNCE_WHEN_BUSY: &str = "S3DLIO_DIRECT_IO_BOUNCE_WHEN_BUSY";
 
+/// Environment variable choosing what `direct://` does with memory of the caller's that does not
+/// start on a page: `warn` (default), `allow` or `error`. See `memory::UnalignedPolicy`.
+pub const ENV_DIRECT_IO_UNALIGNED: &str = "S3DLIO_DIRECT_IO_UNALIGNED";
+
 /// Environment variable choosing how a `direct://` GET reads: `direct` (default for now) reads
 /// straight into one fresh page-aligned buffer of the object's size, zero copies but fresh page
 /// faults on every call; `pooled` reads through the shared bounce pool (warm buffers, one copy

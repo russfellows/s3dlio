@@ -16,7 +16,7 @@ use dgen_data::{DataGenerator, GeneratorConfig, NumaMode};
 use super::python_core_api::{py_err, PyBytesView};
 use crate::data_gen_alt::{generate_into, try_generate_data_with_config};
 use crate::hardware::{recommended_data_gen_threads, total_cpus};
-use crate::memory::check_caller_buffer;
+use crate::memory::{check_caller_buffer, UnalignedPolicy};
 
 // =============================================================================
 // Simple API - Single-call data generation
@@ -176,7 +176,13 @@ fn generate_into_buffer(
         return Ok(0);
     }
     let num_threads = threads.unwrap_or_else(|| recommended_data_gen_threads(None, None));
-    check_caller_buffer(buf.buf_ptr() as *const u8, size, "generate_into_buffer");
+    check_caller_buffer(
+        buf.buf_ptr() as *const u8,
+        size,
+        "generate_into_buffer",
+        UnalignedPolicy::from_env(),
+    )
+    .map_err(|e| PyErr::new::<pyo3::exceptions::PyValueError, _>(e.to_string()))?;
 
     // The generator writes straight into the caller's memory: no buffer of our own, no copy.
     //

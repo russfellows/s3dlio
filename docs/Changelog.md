@@ -5,6 +5,28 @@
 **Read this before you update.** `direct://` no longer falls back to buffered I/O. The same seed gives other data than before. `put()` makes data
 for every object, so it needs memory for `max_in_flight` objects. A few public Rust constants of the old data generators are gone.
 
+### Added — a `direct://` transfer says whether unaligned memory cost a copy
+
+`ObjectStore::put_with_report` (a default method: stores that do not report say "unknown"), the `TransferReport` it
+returns, `ReceiveProgress::copied_because_unaligned()`, and `direct_transfer_counters()` (process-wide totals). Nothing
+existing changes its signature.
+
+### Added — `S3DLIO_DIRECT_IO_UNALIGNED`: what `direct://` does with unaligned caller memory
+
+`warn` (default: use it, copy it, say so once per process), `allow`, or `error` (refuse before any I/O). It covers
+the source of `put`, the destination of `get_into`, and `generate_into_buffer`. New in Rust:
+`memory::UnalignedPolicy`, `memory::UnalignedBuffer`, `FileSystemConfig::unaligned_buffers` (code that builds that
+struct field by field must add it or use `..Default::default()`).
+
+### Changed — `direct://` range reads and the range engine copy nothing (#312)
+
+- The range engine reads each range straight into the result; before, every byte was copied once from a read buffer.
+  Its ranges are made whole pages. Only a last partial page is copied.
+- `get_range` returns the aligned buffer it read into, also on a store with a `buffer_pool`; before, it copied the
+  range out of a pooled buffer. The pool no longer serves these reads (it still bounds reads larger than a pooled
+  buffer).
+- Every result of `file://` and `direct://` reads through this store starts on a page, buffered reads included.
+
 ### Changed — every buffer s3dlio allocates for data starts on a page (#312, first part)
 
 `direct://` (`O_DIRECT`) cannot use memory that does not start on a page, and copies it through a bounce buffer.
@@ -51,6 +73,8 @@ What a caller sees:
 
 What the fallback had hidden now works with O_DIRECT:
 
+- A full disk is `ENOSPC`, also when the direct write comes back short off a page boundary: the write goes on from
+  the boundary before, and the kernel says why it stops.
 - `get_range` answers as on `file://` for an offset or length past the end of the file (up to `u64::MAX`), and a file
   that shrinks while it is read is an error, not short data.
 - A read that ends off a page boundary at the end of a file is not repeated from there.

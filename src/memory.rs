@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 // SPDX-FileCopyrightText: 2025 Russ Fellows <russ.fellows@gmail.com>
 
+use crate::constants::ENV_DIRECT_IO_UNALIGNED;
 use bytes::{Bytes, BytesMut};
 use std::alloc::{alloc, alloc_zeroed, dealloc, Layout};
 use std::ptr::NonNull;
@@ -498,23 +499,114 @@ pub(crate) fn address_is_page_aligned(ptr: *const u8) -> bool {
     (ptr as usize).is_multiple_of(page_size())
 }
 
-/// Look at a buffer the CALLER allocated, before s3dlio writes into it. It is used in place
-/// either way; an unaligned one is reported once per process, because a later `direct://`
-/// transfer of it needs a copy. Returns whether it is aligned.
+/// What to do with memory of the CALLER's that does not start on a page, where a `direct://`
+/// transfer of it needs a copy: `S3DLIO_DIRECT_IO_UNALIGNED` =
+/// `warn` (default), `allow` or `error`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum UnalignedPolicy {
+    /// Use it, and say so once per process.
+    #[default]
+    Warn,
+    /// Use it silently.
+    Allow,
+    /// Refuse with [`UnalignedBuffer`], before anything is read or written.
+    Error,
+}
+
+impl UnalignedPolicy {
+    /// The value of the variable; `None` when it is none of the three words.
+    fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "" | "warn" => Some(Self::Warn),
+            "allow" => Some(Self::Allow),
+            "error" => Some(Self::Error),
+            _ => None,
+        }
+    }
+
+    /// The policy of the environment (and of an opted-in `.env` file).
+    pub fn from_env() -> Self {
+        crate::dotenv::apply();
+        let Ok(raw) = std::env::var(ENV_DIRECT_IO_UNALIGNED) else {
+            return Self::default();
+        };
+        Self::parse(&raw).unwrap_or_else(|| {
+            static REPORTED: AtomicBool = AtomicBool::new(false);
+            if !REPORTED.swap(true, Ordering::Relaxed) {
+                tracing::warn!(
+                    "{ENV_DIRECT_IO_UNALIGNED}={raw:?} is not warn, allow or error: using warn"
+                );
+            }
+            Self::default()
+        })
+    }
+}
+
+/// The refusal of [`UnalignedPolicy::Error`]. In an `anyhow` chain:
+/// `err.downcast_ref::<UnalignedBuffer>()`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct UnalignedBuffer {
+    /// The call that was given the buffer.
+    pub what: &'static str,
+    /// How far past a page boundary it starts.
+    pub offset: usize,
+    /// Its length.
+    pub len: usize,
+    /// The page size.
+    pub page_size: usize,
+}
+
+impl std::fmt::Display for UnalignedBuffer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{}: the caller's buffer starts {} bytes past a page boundary ({} bytes, page size \
+             {}), and {ENV_DIRECT_IO_UNALIGNED}=error refuses it",
+            self.what, self.offset, self.len, self.page_size
+        )
+    }
+}
+
+impl std::error::Error for UnalignedBuffer {}
+
+/// Look at a buffer of the CALLER's before `what` uses it. It is used in place either way; an
+/// unaligned one needs a copy in a `direct://` transfer, and `policy` says what to do about it.
+/// Returns whether it is aligned (an empty one is; only the start is looked at).
 ///
 /// The one place that decides what happens to unaligned caller memory.
-pub fn check_caller_buffer(ptr: *const u8, len: usize, what: &str) -> bool {
+pub fn check_caller_buffer(
+    ptr: *const u8,
+    len: usize,
+    what: &'static str,
+    policy: UnalignedPolicy,
+) -> Result<bool, UnalignedBuffer> {
     static REPORTED: AtomicBool = AtomicBool::new(false);
-    let aligned = len == 0 || address_is_page_aligned(ptr);
-    if !aligned && !REPORTED.swap(true, Ordering::Relaxed) {
-        tracing::warn!(
-            "{what}: the caller's buffer does not start on a page ({} bytes); a later direct:// \
-             transfer of it will need a copy. s3dlio.aligned_buffer(size) gives a buffer that \
-             does not. Reported once per process.",
-            len
-        );
+    if len == 0 || address_is_page_aligned(ptr) {
+        return Ok(true);
     }
-    aligned
+    match policy {
+        UnalignedPolicy::Allow => {}
+        UnalignedPolicy::Warn => {
+            if !REPORTED.swap(true, Ordering::Relaxed) {
+                tracing::warn!(
+                    "{what}: the caller's buffer does not start on a page ({len} bytes): a \
+                     direct:// transfer of it needs a copy. s3dlio.aligned_buffer(size) gives a \
+                     buffer that does not. {ENV_DIRECT_IO_UNALIGNED}=allow silences this, \
+                     =error refuses such buffers. Reported once per process."
+                );
+            }
+        }
+        UnalignedPolicy::Error => {
+            return Err(UnalignedBuffer {
+                what,
+                offset: ptr as usize % page_size(),
+                len,
+                page_size: page_size(),
+            })
+        }
+    }
+    Ok(false)
 }
 
 mod sealed {

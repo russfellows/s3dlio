@@ -7,7 +7,7 @@
 //! OS error, and everything the fallback used to cover up works with O_DIRECT itself.
 
 use super::*;
-use crate::direct_fault::{arm, Action, At, Op};
+use crate::direct_fault::{arm, Action, At, Call, Op};
 use crate::file_store::FileSystemObjectStore;
 
 const MIB: usize = 1024 * 1024;
@@ -496,7 +496,7 @@ async fn a_short_read_in_the_middle_of_a_file_is_an_error() {
 /// The three things every direct call must have on a page boundary: each one alone is caught.
 #[test]
 fn the_alignment_check_catches_address_length_and_offset() {
-    let page = system_page_size();
+    let page = crate::memory::page_size();
     assert!(check_direct_alignment(4 * page, page, 0).is_ok());
     for (addr, len, offset, what) in [
         (4 * page + 8, page, 0, "address"),
@@ -522,13 +522,13 @@ fn the_alignment_check_catches_address_length_and_offset() {
 fn an_unaligned_direct_call_is_not_sent() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("f");
-    std::fs::write(&path, vec![7u8; 4 * system_page_size()]).unwrap();
+    std::fs::write(&path, vec![7u8; 4 * crate::memory::page_size()]).unwrap();
     let file = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
         .open(&path)
         .unwrap();
-    let page = system_page_size();
+    let page = crate::memory::page_size();
     let mut buf = AlignedBuf::new_zeroed(2 * page, page).unwrap();
     for (skew, len, offset) in [(8, page, 0), (0, page - 1, 0), (0, page, 1)] {
         let ptr = crate::direct_bounce::SendPtr(unsafe { buf.as_mut_ptr().add(skew) });
@@ -622,4 +622,194 @@ async fn the_o_direct_probe_answers_yes_where_o_direct_works() {
         .collect();
     left.sort();
     assert_eq!(left, [".test_direct_io", "probe"]);
+}
+
+/// A full disk is a normal event. A direct write that comes back short off a page boundary goes
+/// on from the page before, so the caller gets the kernel's ENOSPC, or a complete object.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_short_write_goes_on_from_a_page_boundary() {
+    let Some(dir) = odirect_dir() else { return };
+    let store = store();
+    let path = dir.path().join("short-write.bin");
+    let stop = 4 * PAGE;
+    let short = || arm(&path, Op::Write, At::Any, Action::Cap(stop + 512));
+    let full = || {
+        arm(
+            &path,
+            Op::Write,
+            At::From(stop as u64),
+            Action::Fail(libc::ENOSPC),
+        )
+    };
+    let mut aligned = AlignedBuf::new_zeroed(2 * MIB, PAGE).unwrap();
+    aligned.as_mut_slice().copy_from_slice(&pattern(2 * MIB));
+    // Private bounce buffer, pooled buffers, straight from an aligned source.
+    let payloads = [
+        Bytes::from(pattern(60 * 1024 + 7)),
+        Bytes::from(pattern(3 * MIB + 7)).slice(1..),
+        Bytes::from_owner(AlignedBytes {
+            buf: aligned,
+            start: 0,
+            len: 2 * MIB,
+        }),
+    ];
+    for (i, data) in payloads.iter().enumerate() {
+        std::fs::write(&path, b"").unwrap();
+        {
+            let (_s, f) = (short(), full());
+            let err = store
+                .put(&uri(&path), data.clone())
+                .await
+                .expect_err("full");
+            assert!(f.hits() > 0, "{i}: not resumed");
+            check(err, libc::ENOSPC, "O_DIRECT write failed", &path);
+        }
+        let _s = short();
+        store
+            .put(&uri(&path), data.clone())
+            .await
+            .expect("complete");
+        assert!(std::fs::read(&path).unwrap() == data.as_ref(), "{i}");
+    }
+
+    // The streaming writer, through its staging buffer and straight from the caller.
+    let data = pattern(3 * MIB + 7);
+    for full_disk in [true, false] {
+        let mut writer = store.get_writer(&uri(&path)).await.unwrap();
+        let _s = short();
+        let _f = full_disk.then(full);
+        let mut written = writer.write_chunk(&data[..1000]).await;
+        if written.is_ok() {
+            written = writer.write_chunk(&data[1000..]).await;
+        }
+        if written.is_ok() {
+            written = writer.finalize().await;
+        }
+        match written {
+            Err(e) => {
+                assert!(full_disk, "{e:#}");
+                assert_eq!(errno_of(&e), Some(libc::ENOSPC), "{e:#}");
+            }
+            Ok(()) => {
+                assert!(!full_disk);
+                assert!(std::fs::read(&path).unwrap() == data);
+            }
+        }
+    }
+}
+
+/// A write that keeps stopping inside the same page is an error, not a loop.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_write_that_makes_no_progress_is_an_error() {
+    let Some(dir) = odirect_dir() else { return };
+    let path = dir.path().join("stuck.bin");
+    std::fs::write(&path, b"").unwrap();
+    let fault = arm(&path, Op::Write, At::Any, Action::CapEvery(512));
+    let err = tokio::time::timeout(
+        std::time::Duration::from_secs(20),
+        store().put(&uri(&path), Bytes::from(pattern(MIB))),
+    )
+    .await
+    .expect("no loop")
+    .expect_err("no progress");
+    assert!(format!("{err:#}").contains("no progress"), "{err:#}");
+    assert_eq!(fault.hits(), 2, "tried once more, then gave up");
+}
+
+/// Every result starts on a page, buffered reads included (#312).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn every_result_starts_on_a_page() {
+    let Some(dir) = odirect_dir() else { return };
+    let path = dir.path().join("aligned.bin");
+    // Small enough for the allocator to give unaligned memory unless a page is asked for.
+    let data = pattern(3 * PAGE + 100);
+    std::fs::write(&path, &data).unwrap();
+    let buffered = ConfigurableFileSystemObjectStore::new(FileSystemConfig::default());
+    let opted_out = ConfigurableFileSystemObjectStore::new(FileSystemConfig {
+        min_io_size: MIB,
+        ..FileSystemConfig::direct_io()
+    });
+    let check = |got: Bytes, want: &[u8], what: &str| {
+        assert!(got == want, "{what}");
+        assert!(crate::memory::is_page_aligned(&got), "{what}");
+    };
+    let file = format!("file://{}", path.display());
+    // Several times over: an allocator may happen to start one buffer on a page.
+    let mut kept = Vec::new();
+    for _ in 0..8 {
+        for (name, store, uri) in [
+            ("buffered", &buffered, &file),
+            ("opted out", &opted_out, &uri(&path)),
+            ("direct", &store(), &uri(&path)),
+        ] {
+            let whole = store.get(uri).await.unwrap();
+            kept.push(whole.clone());
+            check(whole, &data, name);
+            let tail = store.get_range(uri, 0, None).await.unwrap();
+            kept.push(tail.clone());
+            check(tail, &data, name);
+        }
+        let part = buffered
+            .get_range(&file, PAGE as u64, Some(100))
+            .await
+            .unwrap();
+        kept.push(part.clone());
+        check(part, &data[PAGE..PAGE + 100], "buffered range");
+    }
+}
+
+/// The range engine reads into the object it returns; only a last partial page goes through a
+/// block of its own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_range_engine_reads_straight_into_the_result() {
+    let Some(dir) = odirect_dir() else { return };
+    let path = dir.path().join("engine.bin");
+    let data = pattern(5 * MIB + 7);
+    std::fs::write(&path, &data).unwrap();
+    let mut config = FileSystemConfig::direct_io();
+    config.enable_range_engine = true;
+    config.range_engine.min_split_size = MIB as u64;
+    // Not a multiple of the page: the store makes it one.
+    config.range_engine.chunk_size = MIB + 100;
+    let store = ConfigurableFileSystemObjectStore::new(config);
+    let watch = arm(&path, Op::Read, At::Any, Action::Watch);
+    let got = store.get(&uri(&path)).await.unwrap();
+    assert!(got == data);
+    let calls = watch.calls();
+    assert!(calls.len() >= 5, "{} reads", calls.len());
+    let base = got.as_ptr() as usize;
+    let (into_result, elsewhere): (Vec<&Call>, Vec<&Call>) = calls
+        .iter()
+        .partition(|c| c.addr >= base && c.addr + c.len <= base + got.len());
+    assert!(
+        into_result
+            .iter()
+            .all(|c| c.addr - base == c.offset as usize),
+        "each read goes to its own place in the result"
+    );
+    assert_eq!(elsewhere.len(), 1, "one tail block: {elsewhere:?}");
+    assert_eq!(elsewhere[0].len, PAGE);
+}
+
+/// A range read returns the buffer the kernel wrote, also on a store that has a buffer pool.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_range_read_returns_the_buffer_it_read_into() {
+    let Some(dir) = odirect_dir() else { return };
+    let path = dir.path().join("range.bin");
+    let data = pattern(3 * MIB);
+    std::fs::write(&path, &data).unwrap();
+    let store = store();
+    assert!(store.config.buffer_pool.is_some(), "the store has a pool");
+    for skew in [0, 1] {
+        let watch = arm(&path, Op::Read, At::Any, Action::Watch);
+        let offset = PAGE + skew;
+        let got = store
+            .get_range(&uri(&path), offset as u64, Some(MIB as u64))
+            .await
+            .unwrap();
+        assert!(got == data[offset..offset + MIB]);
+        let calls = watch.calls();
+        assert_eq!(calls.len(), 1, "{calls:?}");
+        assert_eq!(got.as_ptr() as usize, calls[0].addr + skew, "no copy");
+    }
 }

@@ -324,3 +324,43 @@ async fn test_factory_functions() -> Result<()> {
 
     Ok(())
 }
+
+/// Opt-in: a really full disk gives ENOSPC. `S3DLIO_TEST_FULL_DIR` names a writable directory on
+/// a small filesystem that does O_DIRECT, for example without root
+/// `unshare -Urm sh -c 'mkdir -p /tmp/full && mount -t tmpfs -o size=1m tmpfs /tmp/full &&
+/// S3DLIO_TEST_FULL_DIR=/tmp/full cargo test --test test_direct_io full_disk'`.
+#[cfg(unix)]
+#[tokio::test]
+async fn test_full_disk_is_enospc() -> Result<()> {
+    let Some(dir) = std::env::var_os("S3DLIO_TEST_FULL_DIR") else {
+        eprintln!("SKIPPED: set S3DLIO_TEST_FULL_DIR to a directory on a small filesystem");
+        return Ok(());
+    };
+    let dir = std::path::PathBuf::from(dir);
+    let store = ConfigurableFileSystemObjectStore::new(FileSystemConfig::direct_io());
+    let data = bytes::Bytes::from(vec![7u8; 8 * 1024 * 1024 + 5]);
+    let errno = |err: &anyhow::Error| {
+        err.chain()
+            .find_map(|e| e.downcast_ref::<std::io::Error>())
+            .and_then(std::io::Error::raw_os_error)
+    };
+
+    let path = dir.join("put.bin");
+    let uri = format!("direct://{}", path.display());
+    let err = store.put(&uri, data.slice(1..)).await.expect_err("too big");
+    assert_eq!(errno(&err), Some(libc::ENOSPC), "{err:#}");
+    std::fs::remove_file(&path)?;
+
+    let path = dir.join("stream.bin");
+    let mut writer = store
+        .get_writer(&format!("direct://{}", path.display()))
+        .await?;
+    let mut written = writer.write_chunk(&data).await;
+    if written.is_ok() {
+        written = writer.finalize().await;
+    }
+    let err = written.expect_err("too big");
+    assert_eq!(errno(&err), Some(libc::ENOSPC), "{err:#}");
+    std::fs::remove_file(&path)?;
+    Ok(())
+}

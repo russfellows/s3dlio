@@ -225,7 +225,7 @@ pub use crate::data_loader::options::LoaderOptions;
 pub use crate::data_loader::dataset; // re-export the whole module as `s3dlio::dataset`
 
 // Common object store types (available for both backends)
-pub use object_store::{infer_scheme, ObjectMetadata, ObjectStore, Scheme};
+pub use object_store::{infer_scheme, ObjectMetadata, ObjectStore, Scheme, TransferReport};
 
 // Native backend specific exports
 #[cfg(feature = "native-backends")]

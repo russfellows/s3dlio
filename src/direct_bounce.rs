@@ -925,7 +925,7 @@ fn pool_for_current_node() -> Option<&'static NodePool> {
     let idx = idx.min(pools.len() - 1);
     let cfg = config();
     pools[idx].get_or_create(BOUNCE_POOL_RETRY, || {
-        let align = DEFAULT_PAGE_SIZE.max(crate::file_store_direct::system_page_size());
+        let align = DEFAULT_PAGE_SIZE.max(crate::memory::page_size());
         NodePool::create(topo, idx, cfg, align)
     })
 }

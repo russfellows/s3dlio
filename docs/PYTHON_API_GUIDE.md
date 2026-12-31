@@ -483,10 +483,9 @@ copies it again on the way to Python. The bytes you get back are a `BytesView` o
   error, because it cannot be told from the first partition of a larger blob whose header was stripped.
 * **`file://` and `direct://`.** Reads use positional reads straight into the destination. They no longer pass
   through tokio's internal buffer, which copied every byte (up to 2 MiB at a time) before the caller's buffer.
-* **`direct://` `get_range`** returns a slice of the aligned buffer the kernel filled (no copy) when that buffer is
-  private to the read. A buffer taken from the shared bounce pool must go back to the pool, so that range is
-  copied out once (see "Remaining copies"). `get_range(uri, offset, 2**64 - 1)` reads to the end of the file, as
-  on `file://`; an offset at or past the end returns an empty result.
+* **`direct://` `get_range`** returns a slice of the aligned buffer the kernel filled: no copy. The range engine
+  reads each of its ranges straight into its place in the result. `get_range(uri, offset, 2**64 - 1)` reads to the
+  end of the file, as on `file://`; an offset at or past the end returns an empty result.
 
 ### get_into_async() / head_async() — Read Into Your Own Buffer ✨ New in v0.10.0
 
@@ -800,9 +799,17 @@ s3dlio.is_page_aligned(memoryview(buf)[1:])    # False
 * `aligned_buffer(size)` has the buffer protocol (`memoryview(buf)`, `np.frombuffer(buf, np.uint8)`); the memory
   lives as long as the object or any view of it. `MemoryError` when the size cannot be had.
 * `generate_into_buffer()` writes straight into any writable, C-contiguous byte buffer. One that does not start on
-  a page is filled all the same, and s3dlio logs one warning per process.
+  a page is filled all the same, and s3dlio logs one warning per process. `S3DLIO_DIRECT_IO_UNALIGNED` = `allow`
+  silences it, `error` refuses such buffers (here `ValueError`; also for unaligned `direct://` sources and
+  `get_into_async` destinations).
 * `is_page_aligned(obj)` takes anything with the buffer protocol, read-only too. An empty buffer is aligned; a
   non-contiguous one (a strided view) is not; `TypeError` for other objects.
+* Rust can ask afterwards whether an unaligned source or destination cost a copy:
+  `ObjectStore::put_with_report(uri, data)` returns a `TransferReport` (`copied_because_unaligned`: `None` where the
+  store does not say; `direct://` does, also through the logging and multi-endpoint wrappers),
+  `ReceiveProgress::copied_because_unaligned()` the same for `get_into`, and
+  `file_store_direct::direct_transfer_counters()` gives process-wide totals of `put` and `get_into` transfers, and of
+  those that copied, to read before and after a run.
 * Rust: `s3dlio::memory::is_page_aligned(&[u8])`, and `s3dlio::PageAligned<T>` (for `Bytes`, `&[u8]`,
   `&mut [u8]`, `Vec<u8>`, `AlignedBuf`, `PooledBuf`), which can only be made by the check and turns into `Bytes`
   without a copy, for `put`.
@@ -863,7 +870,7 @@ themselves is outside s3dlio.
 | 1 | **Network / SDK chunk into the destination.** Each chunk the transport hands up is copied once into its final place (the buffer `get()` returns, a window of the range-engine buffer, or your buffer in `get_into_async`) | Every read from `s3://`, `az://`, `gs://`. This is the one unavoidable copy: the chunk belongs to the transport. s3dlio makes it exactly once per byte and never again | Cannot be avoided. `get_into_async` makes it straight into memory you own |
 | 1a | The same, for an S3 response **without `Content-Length`** (chunked body): the chunks are kept and joined once, so the peak is 2x the body | Rare (S3 sends `Content-Length` on every GET) | Nothing to do; a body with a `Content-Length` peaks at 1x |
 | 2 | **Transforms.** zstd compression when writing a shard or stream with a compression option; zstd decoding of a `.zst` checkpoint shard; the little-endian `float32` decode of `read_npz` (the stored member is sliced out of the archive in place and CRC-checked, then each element is decoded into the page-aligned array NumPy views, because the member's bytes are only 1-byte aligned inside the archive); inflating a compressed NPZ member | Only when you use compression or `read_npz` | Write checkpoints uncompressed to skip the encoder and decoder. The zstd decoder pre-sizes its output when the frame header records the size (frames written with a known size); frames from the streaming encoder carry no size, so their output grows as it is read |
-| 3 | **O_DIRECT bounce for unaligned memory.** `direct://` cannot use unaligned memory with `O_DIRECT`, so (a) a PUT from a source whose address is not page-aligned is copied once through a reused aligned bounce buffer, and the last partial block is always bounced; (a2) a `get_into_async` into an unaligned destination (an odd address, or the sub-alignment tail of an object whose size is not a multiple of the alignment) is read through the bounce pool and copied once into your buffer; an aligned destination is read straight into it; (b) a range-engine read of a large `direct://` object copies each range once from the aligned read buffer into its window of the (unaligned) result; (c) a `direct://` `get_range` served from the shared bounce pool is copied out once, because the pool buffer is reused | `direct://` with O_DIRECT (what `direct://` uses unless configured otherwise) | Use page-aligned memory for PUTs and for `get_into_async` destinations (a `BytesView` from `s3dlio.get("direct://...")` is aligned; a NumPy array whose `ctypes.data` is a multiple of 4096 is too). A `get_range` whose read buffer is private to the call is returned as a slice with no copy. Buffered `direct://` (O_DIRECT off) has none of these |
+| 3 | **O_DIRECT bounce for unaligned memory.** `direct://` cannot use unaligned memory with `O_DIRECT`, so (a) a PUT from a source whose address is not page-aligned is copied once through a reused aligned bounce buffer, and the last partial block is always bounced; (a2) a `get_into_async` into an unaligned destination (an odd address, or the sub-alignment tail of an object whose size is not a multiple of the alignment) is read through the bounce pool and copied once into your buffer; an aligned destination is read straight into it; (b) a range-engine read of a large `direct://` object copies only its last partial page | `direct://` with O_DIRECT (what `direct://` uses unless configured otherwise) | Use page-aligned memory for PUTs and for `get_into_async` destinations (a `BytesView` from `s3dlio.get("direct://...")` is aligned; a NumPy array whose `ctypes.data` is a multiple of 4096 is too). Buffered `direct://` (O_DIRECT off) has none of these |
 | 4 | **Non-contiguous source.** A strided, reversed or transposed array/view must be gathered into logical order | Any write that is given such an array | Pass a C-contiguous array (make it contiguous once, up front, with `np.ascontiguousarray`) |
 | 5 | **Object with only `__bytes__()`.** Python builds one `bytes` for it | A payload that is neither a buffer nor `bytes` | Expose the buffer protocol (or pass a `bytes`/`BytesView`) |
 | 6 | **`bytes`-returning compatibility APIs.** A Python `bytes` owns its memory, so building one from a fetched buffer is one copy: `load_checkpoint_with_validation` (returns `bytes`), `bytes(item)` / `bytes(view)`, `ObjectStoreMapDataset(return_type="bytes")`, and `read()` of the file-like reader of `return_type="reader"` (it returns `bytes` slices, as file objects do; the reader itself holds the fetched buffer without copying it) | Only when you call them | `load_checkpoint_with_validation_view` (a `BytesView`), `memoryview(item)` / `np.frombuffer(item)` / `item.data`, `return_type="tensor"` |
