@@ -16,8 +16,9 @@ use crate::config::Config;
 use crate::config::ObjectType;
 #[cfg(feature = "hdf5")]
 use crate::data_formats::build_hdf5;
-use crate::data_formats::{build_npz, build_tfrecord};
-use crate::data_gen_alt::{generate_controlled_data_alt, GeneratorConfig};
+use crate::data_formats::npz::npz_object;
+use crate::data_formats::tfrecord::tfrecord_object;
+use crate::data_gen_alt::{generate_controlled_data_alt, generate_vec, GeneratorConfig};
 
 // =============================================================================
 // Public API: generate_object
@@ -39,12 +40,15 @@ pub fn generate_object(cfg: &Config) -> anyhow::Result<Bytes> {
     } else {
         (1, 1)
     };
-    let data = generate_controlled_data_alt(total_bytes, dedup, compress, None);
-
+    // Every format is generated straight into the final object: nothing is generated first and
+    // then copied into its container (HDF5 excepted, whose library keeps and copies an image).
     let object = match cfg.object_type {
-        ObjectType::Npz => build_npz(cfg.elements, cfg.element_size, &data)?,
+        ObjectType::Npz => npz_object(cfg.elements, total_bytes, dedup, compress)?,
         #[cfg(feature = "hdf5")]
-        ObjectType::Hdf5 => build_hdf5(cfg.elements, cfg.element_size, &data)?,
+        ObjectType::Hdf5 => {
+            let data = generate_controlled_data_alt(total_bytes, dedup, compress, None);
+            build_hdf5(cfg.elements, cfg.element_size, &data)?
+        }
         #[cfg(not(feature = "hdf5"))]
         ObjectType::Hdf5 => anyhow::bail!(
             "HDF5 format is not available in this build.\n\
@@ -58,8 +62,8 @@ pub fn generate_object(cfg: &Config) -> anyhow::Result<Bytes> {
              RHEL/Fedora:   sudo dnf install hdf5-devel\n\
              macOS:         brew install hdf5"
         ),
-        ObjectType::TfRecord => build_tfrecord(cfg.elements, cfg.element_size, &data)?,
-        ObjectType::Raw => data, // as it is, not copied
+        ObjectType::TfRecord => tfrecord_object(cfg.elements, cfg.element_size, dedup, compress)?,
+        ObjectType::Raw => generate_controlled_data_alt(total_bytes, dedup, compress, None),
     };
 
     debug!("Generated payload: {} bytes", object.len());
@@ -71,8 +75,11 @@ pub fn generate_object(cfg: &Config) -> anyhow::Result<Bytes> {
 // =============================================================================
 
 /// `size` random bytes that do not compress.
+///
+/// Returns a `Vec`, which cannot promise a page boundary: use
+/// [`generate_controlled_data_alt`] for a page-aligned `Bytes`.
 pub fn generate_random_data(size: usize) -> Vec<u8> {
-    generate_controlled_data_alt(size, 1, 1, None).into()
+    generate_vec(size, 1, 1)
 }
 
 /// Fill the caller's buffer with random data, on the calling thread or, for a large buffer, with
@@ -102,13 +109,16 @@ pub fn fill_controlled_data(buf: &mut [u8], dedup: usize, compress: usize) {
 // =============================================================================
 
 /// Generate a complete object. `_chunk_size` is accepted for compatibility and changes nothing.
+///
+/// Returns a `Vec`, which cannot promise a page boundary: use
+/// [`generate_controlled_data_alt`] for a page-aligned `Bytes`.
 pub fn generate_controlled_data_streaming(
     size: usize,
     dedup: usize,
     compress: usize,
     _chunk_size: usize,
 ) -> Vec<u8> {
-    generate_controlled_data_alt(size, dedup, compress, None).into()
+    generate_vec(size, dedup, compress)
 }
 
 /// Thin wrapper around `ObjectGenAlt` providing the `new(seed)` / `begin_object()` API
@@ -184,9 +194,34 @@ impl ObjectGen {
         }
     }
 
+    /// [`fill_chunk`](Self::fill_chunk) into a page-aligned `Bytes`: no `Vec`, no zero-filling.
+    pub fn fill_chunk_bytes(&mut self, chunk_size: usize) -> Option<Bytes> {
+        assert!(chunk_size > 0, "Chunk size must be greater than 0");
+        let len = chunk_size.min(self.total_size().saturating_sub(self.position()));
+        if len == 0 {
+            return None;
+        }
+        // SAFETY: the generator has at least `len` bytes left, so it writes them all.
+        let filled = unsafe {
+            crate::memory::PageVec::filled(len, |out| {
+                assert_eq!(self.alt_gen.fill_chunk(out), out.len());
+            })
+        };
+        match filled {
+            Ok(chunk) => Some(chunk.into_bytes()),
+            Err(e) => std::alloc::handle_alloc_error(
+                std::alloc::Layout::from_size_align(e.len, e.align)
+                    .unwrap_or(std::alloc::Layout::new::<u8>()),
+            ),
+        }
+    }
+
     /// Fill the next `chunk_size` bytes of data.
     ///
     /// Returns `None` when all data for this object has been generated.
+    ///
+    /// Returns a `Vec`, which cannot promise a page boundary: see
+    /// [`fill_chunk_bytes`](Self::fill_chunk_bytes).
     pub fn fill_chunk(&mut self, chunk_size: usize) -> Option<Vec<u8>> {
         assert!(chunk_size > 0, "Chunk size must be greater than 0");
         let mut buf = vec![0u8; chunk_size];

@@ -88,7 +88,7 @@ impl StreamingDataWriter {
         }
 
         // Generate the requested chunk
-        let chunk = match object_gen.fill_chunk(chunk_size) {
+        let chunk = match object_gen.fill_chunk_bytes(chunk_size) {
             Some(data) => data,
             None => return Ok(0), // No more data available
         };
