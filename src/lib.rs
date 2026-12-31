@@ -284,6 +284,8 @@ mod python_api;
 
 // The ONE crate-wide guard for unit tests that touch process environment
 // variables (issue #216).
+#[cfg(all(test, unix))]
+mod direct_fault;
 #[cfg(test)]
 mod test_env;
 

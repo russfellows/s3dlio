@@ -17,8 +17,6 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use tokio::fs;
-#[cfg(not(unix))]
-use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tracing::{debug, info, trace, warn};
 
 use crate::constants::{
@@ -41,14 +39,18 @@ use crate::object_store::{
 pub struct FileSystemConfig {
     /// Enable O_DIRECT I/O to bypass page cache (Linux/Unix only)
     pub direct_io: bool,
-    /// Buffer alignment for O_DIRECT (typically system page size)
+    /// Alignment of O_DIRECT buffers, lengths and offsets. `direct://` uses
+    /// `max(alignment, system page size)`, rounded up to a power of two: a smaller value (0, 512)
+    /// is raised to the page size, a larger one is kept.
     pub alignment: usize,
     /// Opt-out threshold for the WHOLE-OBJECT operations (`put`, `get`, `get_into`): with
     /// `direct_io` set, a non-empty object SMALLER than this many bytes is read and written with
     /// ordinary buffered I/O instead of O_DIRECT (through the page cache). It does not apply to
     /// the streaming writer (`DirectIOWriter`), which always writes every byte, including its
-    /// unaligned tail, with O_DIRECT (and has no buffered fallback when the filesystem refuses
-    /// O_DIRECT: the write fails, as before).
+    /// unaligned tail, with O_DIRECT.
+    ///
+    /// Nothing falls back to buffered I/O (#318): where the filesystem refuses O_DIRECT, the
+    /// operation fails with the OS error.
     ///
     /// **Default 0: every byte of a `direct://` object goes through O_DIRECT, however small.**
     /// A sub-block object is written zero-padded to one alignment unit from an aligned bounce
@@ -189,6 +191,33 @@ fn get_system_page_size() -> usize {
     }
 }
 
+/// The alignment of every direct transfer: the configured one, raised to at least the system
+/// page size and to a power of two. Devices with 4 KiB sectors refuse anything smaller.
+pub(crate) fn direct_alignment(configured: usize) -> usize {
+    let at_least_a_page = configured.max(system_page_size());
+    at_least_a_page
+        .checked_next_power_of_two()
+        .unwrap_or_else(system_page_size)
+}
+
+/// The one check every O_DIRECT read and write passes: the buffer address, the length and the
+/// file offset are multiples of the system page size. A call that is not is refused here with
+/// `InvalidInput` and never sent.
+pub(crate) fn check_direct_alignment(addr: usize, len: usize, offset: u64) -> std::io::Result<()> {
+    static PAGE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    let page = *PAGE.get_or_init(system_page_size);
+    if addr.is_multiple_of(page) && len.is_multiple_of(page) && offset.is_multiple_of(page as u64) {
+        return Ok(());
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::InvalidInput,
+        format!(
+            "O_DIRECT call not sent: buffer address {addr:#x}, length {len} and file offset \
+             {offset} must all be multiples of the page size ({page})"
+        ),
+    ))
+}
+
 /// Round `n` down to a multiple of `alignment`.
 fn round_down(n: usize, alignment: usize) -> usize {
     n / alignment * alignment
@@ -276,44 +305,93 @@ pub(crate) fn plan_direct_write(
     steps
 }
 
-/// Process-wide counters of how `direct://` transfers were actually carried out, so a
-/// test (or an operator) can tell a real O_DIRECT transfer from the buffered fallback that
-/// silently takes over when O_DIRECT is refused.
+/// Process-wide counters of the `direct://` transfers that completed with O_DIRECT.
+///
+/// `direct://` never falls back to buffered I/O (#318): an O_DIRECT failure is returned to the
+/// caller. The two `*_fallbacks` fields are kept because callers read them; they are always 0.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct DirectIoCounters {
     /// PUTs completed with O_DIRECT writes.
     pub direct_puts: u64,
-    /// PUTs where O_DIRECT failed and the object was rewritten with buffered I/O.
+    /// Always 0: there is no buffered fallback.
     pub put_fallbacks: u64,
     /// GETs completed with O_DIRECT reads.
     pub direct_gets: u64,
-    /// GETs where O_DIRECT failed and the object was read with buffered I/O.
+    /// Always 0: there is no buffered fallback.
     pub get_fallbacks: u64,
 }
 
 static DIRECT_PUTS: AtomicU64 = AtomicU64::new(0);
-static PUT_FALLBACKS: AtomicU64 = AtomicU64::new(0);
 static DIRECT_GETS: AtomicU64 = AtomicU64::new(0);
-static GET_FALLBACKS: AtomicU64 = AtomicU64::new(0);
 
 /// Count one `get_into` that was carried out with O_DIRECT reads.
 pub(crate) fn note_direct_get() {
     DIRECT_GETS.fetch_add(1, Ordering::Relaxed);
 }
 
-/// Count one `get_into` where O_DIRECT was refused and the read went through buffered I/O.
-pub(crate) fn note_get_fallback() {
-    GET_FALLBACKS.fetch_add(1, Ordering::Relaxed);
-}
-
 /// Snapshot of the process-wide [`DirectIoCounters`].
 pub fn direct_io_counters() -> DirectIoCounters {
     DirectIoCounters {
         direct_puts: DIRECT_PUTS.load(Ordering::Relaxed),
-        put_fallbacks: PUT_FALLBACKS.load(Ordering::Relaxed),
+        put_fallbacks: 0,
         direct_gets: DIRECT_GETS.load(Ordering::Relaxed),
-        get_fallbacks: GET_FALLBACKS.load(Ordering::Relaxed),
+        get_fallbacks: 0,
     }
+}
+
+/// One aligned O_DIRECT write to a new file in `dir`, which is removed again. The name is unique,
+/// so probes running at once (also from other processes) do not meet.
+#[cfg(unix)]
+fn probe_direct_io(dir: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::OpenOptionsExt;
+    static PROBES: AtomicU64 = AtomicU64::new(0);
+
+    let since_epoch = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    let probe = dir.join(format!(
+        ".s3dlio-o_direct-probe-{}-{}-{}",
+        std::process::id(),
+        since_epoch.as_nanos(),
+        PROBES.fetch_add(1, Ordering::Relaxed)
+    ));
+    let page = system_page_size();
+    let block = AlignedBuf::new_zeroed(page, page).map_err(std::io::Error::other)?;
+    let written = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .custom_flags(libc::O_DIRECT)
+        .open(&probe)
+        .and_then(|file| write_all_at(&file, block.as_slice(), 0));
+    // `O_CREAT` can create the file although the open then fails: remove it in every case (but
+    // never a file that was there before).
+    if !matches!(&written, Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists) {
+        let _ = std::fs::remove_file(&probe);
+    }
+    written
+}
+
+/// The error of a failed O_DIRECT transfer: the operation and the path, with the cause (and its
+/// OS error number) kept underneath, so `{:#}` reads
+/// "O_DIRECT write failed for /x/y: Invalid argument (os error 22)". A cancelled transfer is not
+/// a failure of O_DIRECT and is passed through.
+fn direct_failure(operation: &str, path: &Path, error: anyhow::Error) -> anyhow::Error {
+    if crate::direct_bounce::is_cancelled(&error) {
+        return error;
+    }
+    error.context(format!(
+        "O_DIRECT {operation} failed for {}",
+        path.display()
+    ))
+}
+
+/// What a `direct://` transfer returns on a platform that has no O_DIRECT.
+#[cfg(not(unix))]
+fn direct_unsupported() -> anyhow::Error {
+    anyhow::Error::new(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "O_DIRECT is not available on this platform",
+    ))
 }
 
 #[cfg(test)]
@@ -331,9 +409,26 @@ fn sync_file(file: &std::fs::File) -> std::io::Result<()> {
     file.sync_all()
 }
 
+/// Write all of `buf` to an O_DIRECT file at `offset`. Every call, including one that resumes
+/// after a short write, passes [`check_direct_alignment`].
 #[cfg(unix)]
 fn write_all_at(file: &std::fs::File, buf: &[u8], offset: u64) -> std::io::Result<()> {
-    std::os::unix::fs::FileExt::write_all_at(file, buf, offset)
+    use std::os::unix::fs::FileExt;
+    #[cfg(test)]
+    crate::direct_fault::on_io(file, crate::direct_fault::Op::Write, offset, buf.len())?;
+    let mut done = 0;
+    while done < buf.len() {
+        let rest = &buf[done..];
+        let at = offset + done as u64;
+        check_direct_alignment(rest.as_ptr() as usize, rest.len(), at)?;
+        match file.write_at(rest, at) {
+            Ok(0) => return Err(std::io::ErrorKind::WriteZero.into()),
+            Ok(n) => done += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
 }
 
 #[cfg(not(unix))]
@@ -350,8 +445,7 @@ type AllocFn<'a> = &'a dyn Fn(usize, usize) -> Result<AlignedBuf, AlignedAllocEr
 /// PUT `data[base..]` through a private, per-call bounce buffer (the path for small objects, for
 /// the benchmark's per-call strategy, and when the shared pool is unavailable). The buffer holds
 /// one chunk; when it cannot be allocated the chunk size is halved (down to one alignment unit)
-/// instead of aborting, and only then does this return an error (the caller falls back to
-/// buffered I/O). Chunks are copied and written one after the other.
+/// instead of aborting, and only then does this return an error. Chunks are copied and written one after the other.
 #[cfg(unix)]
 fn per_call_bounce_put(
     file: &std::fs::File,
@@ -436,8 +530,10 @@ fn per_call_bounce_put(
 ///   pooled memory cap).
 ///
 /// `write_all_at` resumes after a short write, so a partial write is never lost; if a short
-/// write leaves the next offset unaligned the kernel refuses it (EINVAL) and the caller's
-/// buffered fallback rewrites the whole file.
+/// write leaves the next offset unaligned the kernel refuses it (EINVAL) and that error is
+/// returned.
+///
+/// A failed write is not cleaned up: the file can be left empty or partial.
 #[cfg(unix)]
 pub(crate) fn write_all_direct(
     open: &(dyn Fn() -> std::io::Result<std::fs::File> + Sync),
@@ -578,7 +674,7 @@ fn write_all_direct_with(
     Ok(())
 }
 
-/// Buffered (non-O_DIRECT) range read for the `direct://` store: plain `std::fs` positional
+/// Range read of a store with `direct_io` off: plain `std::fs` positional
 /// reads in a blocking task, straight into the destination Vec that becomes the returned `Bytes`
 /// (Rule #1: `tokio::fs::File::read*` would copy every byte through tokio's internal buffer).
 /// `Some(len)` reads `len` bytes, clamped to the end of the file (so `u64::MAX`, or any length
@@ -616,6 +712,14 @@ async fn read_range_buffered(path: &Path, offset: u64, length: Option<u64>) -> R
     Ok(Bytes::from(data))
 }
 
+/// The error of a read that found less than the file held when it was asked for.
+fn shrank(got: u64, expected: u64) -> std::io::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::UnexpectedEof,
+        format!("direct read returned {got} of {expected} bytes (the file shrank)"),
+    )
+}
+
 /// What a `direct://` aligned range read produced: the bytes, or (when the caller supplied a
 /// window) the number of bytes copied into the start of that window.
 enum RangeRead {
@@ -650,6 +754,9 @@ pub(crate) fn pread_raw(
     offset: u64,
 ) -> std::io::Result<usize> {
     use std::os::fd::AsRawFd;
+    check_direct_alignment(buf.0 as usize, len, offset)?;
+    #[cfg(test)]
+    let most = crate::direct_fault::on_io(file, crate::direct_fault::Op::Read, offset, len)?;
     loop {
         // SAFETY: the caller guarantees `buf` is valid for `len` bytes of writes.
         let n = unsafe {
@@ -661,13 +768,62 @@ pub(crate) fn pread_raw(
             )
         };
         if n >= 0 {
-            return Ok(n as usize);
+            let n = n as usize;
+            #[cfg(test)]
+            let n = n.min(most);
+            return Ok(n);
         }
         let e = std::io::Error::last_os_error();
         if e.kind() != std::io::ErrorKind::Interrupted {
             return Err(e);
         }
     }
+}
+
+/// Read from an O_DIRECT file at `offset` into `buf` until `needed` bytes are there or the file
+/// ends; returns the bytes read (`needed` or more, unless the file ends first). No call asks for
+/// more than `len` bytes in all.
+///
+/// A read that stops off a page boundary is never followed by another one (its offset would be
+/// unaligned): at the end of the file it ends the transfer, anywhere else it is an error.
+///
+/// # Safety
+/// `buf` must be valid for `len` bytes of writes.
+#[cfg(unix)]
+pub(crate) unsafe fn read_until(
+    file: &std::fs::File,
+    buf: crate::direct_bounce::SendPtr,
+    len: usize,
+    offset: u64,
+    needed: usize,
+) -> std::io::Result<usize> {
+    use crate::direct_bounce::SendPtr;
+
+    let page = system_page_size();
+    // The most one call asks for, itself whole pages.
+    let max_io = round_down(MAX_SINGLE_IO_BYTES, page);
+    let mut total = 0usize;
+    while total < needed.min(len) {
+        // SAFETY: `[total, len)` lies inside the buffer the caller guarantees.
+        let dst = SendPtr(unsafe { buf.0.add(total) });
+        let n = pread_raw(file, dst, (len - total).min(max_io), offset + total as u64)?;
+        if n == 0 {
+            break; // end of file
+        }
+        total += n;
+        if total < needed && !total.is_multiple_of(page) {
+            let size = file.metadata()?.len();
+            let at = offset + total as u64;
+            if at < size {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    format!("O_DIRECT read stopped at byte {at} of a {size} byte file"),
+                ));
+            }
+            break;
+        }
+    }
+    Ok(total)
 }
 
 /// Read `len` bytes of `file` (opened with O_DIRECT), starting at file offset `base` (a multiple
@@ -698,7 +854,8 @@ pub(crate) unsafe fn read_direct_into(
 
     let alignment = alignment.max(1);
     let dest = SendPtr(dest);
-    let read_at = |buf, want, off| pread_raw(file, buf, want, base + off);
+    // SAFETY (here and below): the pool hands `read_at` a buffer of at least `want` bytes.
+    let read_at = |buf, want, off| unsafe { read_until(file, buf, want, base + off, want) };
     // A small read (a sub-block file, or the sub-alignment tail of a large one) never touches
     // the pool: its own block buffer, no queueing behind bulk transfers (issue #296).
     let small = round_up(len, alignment) <= crate::direct_bounce::SMALL_PRIVATE_BOUNCE_BYTES;
@@ -738,8 +895,8 @@ pub(crate) unsafe fn read_direct_into(
 /// call. With `pooled` the object goes through the shared warm bounce pool instead (one copy into
 /// the destination). Which is faster depends on load; see `docs/Environment_Variables.md`.
 ///
-/// Errors when the file is shorter than `file_size` (it shrank), so the caller's buffered
-/// fallback re-reads it, and when the aligned allocation fails.
+/// Errors when the file is shorter than `file_size` (it shrank), and when the aligned
+/// allocation fails.
 #[cfg(unix)]
 pub(crate) fn read_all_direct(
     file: &std::fs::File,
@@ -773,7 +930,8 @@ fn read_all_direct_with(
     let capacity = round_up(file_size, alignment);
     let buf = AlignedBuf::new(capacity, alignment)?;
     let dest = SendPtr(buf.as_ptr() as *mut u8);
-    let read_at = |b, len, off| pread_raw(file, b, len, off);
+    // SAFETY: the pool hands `read_at` a buffer of at least `len` bytes.
+    let read_at = |b, len, off| unsafe { read_until(file, b, len, off, len) };
 
     // SAFETY: `dest` is valid for `capacity >= file_size` bytes and exclusively ours.
     // (A small object reads straight into its own buffer even in pooled mode: no pool lease.)
@@ -781,25 +939,10 @@ fn read_all_direct_with(
         && capacity > crate::direct_bounce::SMALL_PRIVATE_BOUNCE_BYTES
         && unsafe { pooled_get(file_size, alignment, dest, cancel, &read_at)? };
     if !pooled {
-        let max_io = round_down(MAX_SINGLE_IO_BYTES, alignment).max(alignment);
-        let mut total = 0usize;
-        while total < file_size {
-            // Whole alignment units at an aligned offset; the last read may come back short at EOF.
-            let want = (capacity - total).min(max_io);
-            // SAFETY: `[total, total + want)` lies inside the allocation; the kernel fills it.
-            let n = pread_raw(
-                file,
-                SendPtr(unsafe { dest.0.add(total) }),
-                want,
-                total as u64,
-            )?;
-            if n == 0 {
-                break; // EOF
-            }
-            total += n;
-        }
+        // SAFETY: `dest` is valid for `capacity` bytes and exclusively ours.
+        let total = unsafe { read_until(file, dest, capacity, 0, file_size)? };
         if total < file_size {
-            bail!("direct read returned {total} of {file_size} bytes (file shrank)");
+            return Err(shrank(total as u64, file_size as u64).into());
         }
     }
     // `AlignedBytes` exposes only `[0, file_size)` (all written by the reads above) through a raw
@@ -907,6 +1050,12 @@ impl DirectIOWriter {
             CompressionConfig::Zstd { level } => zstd::Encoder::new(Vec::new(), *level).ok(),
         };
 
+        // Without O_DIRECT a direct writer is refused, never silently buffered (#318).
+        #[cfg(not(unix))]
+        if config.direct_io {
+            return Err(direct_unsupported());
+        }
+
         // Create and open the file for writing with appropriate flags
         let mut file = None;
         let mut direct = None;
@@ -933,7 +1082,7 @@ impl DirectIOWriter {
             ));
         }
 
-        let alignment = config.alignment.max(1);
+        let alignment = direct_alignment(config.alignment);
         let staging_cap =
             round_down(DEFAULT_DIRECT_IO_WRITER_STAGING_SIZE, alignment).max(alignment);
 
@@ -990,7 +1139,7 @@ impl DirectIOWriter {
 
     /// Feed `data` to the O_DIRECT stream (see the type docs for the copy rules).
     fn stage_direct(&mut self, mut data: &[u8]) -> Result<()> {
-        let alignment = self.config.alignment.max(1);
+        let alignment = direct_alignment(self.config.alignment);
         let max_io = round_down(MAX_SINGLE_IO_BYTES, alignment).max(alignment);
         while !data.is_empty() {
             // Data is already staged (an earlier chunk ended off a block boundary): top the
@@ -1043,7 +1192,7 @@ impl DirectIOWriter {
         if self.staging.is_some() {
             return Ok(());
         }
-        let alignment = self.config.alignment.max(1);
+        let alignment = direct_alignment(self.config.alignment);
         // Allocation failure is an error to the caller, never a panic; halve until it fits.
         let mut cap = self.staging_cap;
         let buf = loop {
@@ -1156,7 +1305,7 @@ impl ObjectWriter for DirectIOWriter {
             // (< one alignment unit) goes out as ONE zero-padded block, also with O_DIRECT, and the
             // file is truncated back to its exact length (issue #296). The block is written from
             // the staging buffer in place: the remainder already sits at an aligned offset in it.
-            let alignment = self.config.alignment.max(1);
+            let alignment = direct_alignment(self.config.alignment);
             let aligned = round_down(self.staged, alignment);
             let remainder = self.staged - aligned;
             if aligned > 0 {
@@ -1293,54 +1442,29 @@ impl ConfigurableFileSystemObjectStore {
         Self::new(FileSystemConfig::high_performance())
     }
 
-    /// Test if the filesystem at the given path supports O_DIRECT
+    /// Test if the filesystem at the given path supports O_DIRECT: write one aligned page to a
+    /// new file of its own there, and remove it. `direct://` has no buffered fallback, so a
+    /// caller that wants to choose `file://` instead can ask here first.
     pub async fn test_direct_io_support(path: &Path) -> bool {
         #[cfg(unix)]
         {
-            // Create a test file to check O_DIRECT support
-            let test_path = path.join(".test_direct_io");
-            let result = tokio::task::spawn_blocking(move || -> bool {
-                use std::fs::OpenOptions;
-                use std::io::Write;
-                use std::os::unix::fs::OpenOptionsExt;
-
-                // Try to create a small file with O_DIRECT
-                match OpenOptions::new()
-                    .write(true)
-                    .create(true)
-                    .truncate(true)
-                    .custom_flags(libc::O_DIRECT)
-                    .open(&test_path)
-                {
-                    Ok(mut file) => {
-                        // Try to write aligned data
-                        let page_size = get_system_page_size();
-                        let test_data = vec![0u8; page_size];
-                        let write_result = file.write_all(&test_data);
-
-                        // Clean up test file
-                        let _ = std::fs::remove_file(&test_path);
-
-                        write_result.is_ok()
-                    }
-                    Err(_) => false,
-                }
-            })
-            .await;
-
-            result.unwrap_or(false)
+            let dir = path.to_path_buf();
+            tokio::task::spawn_blocking(move || probe_direct_io(&dir).is_ok())
+                .await
+                .unwrap_or(false)
         }
 
         #[cfg(not(unix))]
         {
+            let _ = path;
             false // O_DIRECT not supported on non-Unix systems
         }
     }
 
     /// Convert a URI to a filesystem path (accepts both file:// and direct:// schemes)
-    /// The O_DIRECT alignment, never 0 (a 0 in the config would divide by zero).
+    /// The O_DIRECT alignment (see [`direct_alignment`]).
     fn alignment(&self) -> usize {
-        self.config.alignment.max(1)
+        direct_alignment(self.config.alignment)
     }
 
     fn uri_to_path(uri: &str) -> Result<PathBuf> {
@@ -1426,74 +1550,34 @@ impl ConfigurableFileSystemObjectStore {
         })
     }
 
-    /// Create OpenOptions with appropriate flags for the configuration
-    #[cfg(not(unix))]
-    fn create_open_options(&self, read: bool, write: bool) -> fs::OpenOptions {
-        let mut options = fs::OpenOptions::new();
-        options.read(read).write(write);
-
-        if write {
-            options.create(true).truncate(true);
-        }
-
-        #[cfg(unix)]
-        {
-            if self.config.direct_io {
-                // O_DIRECT flag (Linux/Unix)
-                options.custom_flags(libc::O_DIRECT);
-            }
-            if self.config.sync_writes && write {
-                // O_SYNC flag for synchronous writes
-                options.custom_flags(libc::O_SYNC);
-            }
-        }
-
-        options
-    }
-
-    /// Read file with O_DIRECT if configured
+    /// Read a whole file: with O_DIRECT when configured, and then only with O_DIRECT (#318).
     async fn read_file_direct(&self, path: &Path) -> Result<Bytes> {
         if !self.config.direct_io {
-            // Fallback to normal tokio read
             let data = fs::read(path).await?;
             return Ok(Bytes::from(data));
         }
 
-        // For O_DIRECT, we need to be careful about alignment and may need to fall back
-        match self.try_read_file_direct(path).await {
-            Ok(data) => Ok(data),
-            Err(e) if crate::direct_bounce::is_cancelled(&e) => Err(e),
-            Err(e) => {
-                // If O_DIRECT fails, fall back to regular I/O
-                GET_FALLBACKS.fetch_add(1, Ordering::Relaxed);
-                warn!(
-                    "O_DIRECT read failed for {}, falling back to regular I/O: {}",
-                    path.display(),
-                    e
-                );
-                let data = fs::read(path).await?;
-                Ok(Bytes::from(data))
-            }
-        }
-    }
-
-    /// Try to read file with O_DIRECT, may fail due to alignment or filesystem support
-    ///
-    /// The object is read straight into one page-aligned buffer (no bounce copy) that is
-    /// returned as the `Bytes`, so the result is page-aligned.
-    async fn try_read_file_direct(&self, path: &Path) -> Result<Bytes> {
-        let metadata = fs::metadata(path).await?;
+        let metadata = fs::metadata(path)
+            .await
+            .map_err(|e| direct_failure("read", path, e.into()))?;
         let file_size = metadata.len() as usize;
-
         if file_size == 0 {
             return Ok(Bytes::new());
         }
-
         // Only the explicit opt-out sends a small object through the page cache (default 0: never).
         if file_size < self.config.min_io_size {
             return Ok(Bytes::from(fs::read(path).await?));
         }
+        self.try_read_file_direct(path, file_size)
+            .await
+            .map_err(|e| direct_failure("read", path, e))
+    }
 
+    /// Read the `file_size` bytes of a file with O_DIRECT.
+    ///
+    /// The object is read straight into one page-aligned buffer (no bounce copy) that is
+    /// returned as the `Bytes`, so the result is page-aligned.
+    async fn try_read_file_direct(&self, path: &Path, file_size: usize) -> Result<Bytes> {
         #[cfg(unix)]
         {
             let path = path.to_owned();
@@ -1503,13 +1587,7 @@ impl ConfigurableFileSystemObjectStore {
 
             // Use spawn_blocking to run sync I/O in thread pool
             tokio::task::spawn_blocking(move || -> Result<Bytes> {
-                use std::fs::OpenOptions;
-                use std::os::unix::fs::OpenOptionsExt;
-
-                let file = OpenOptions::new()
-                    .read(true)
-                    .custom_flags(libc::O_DIRECT)
-                    .open(&path)?;
+                let file = crate::file_get_into::open_direct(&path)?;
 
                 // One read per at most 2 GiB into one aligned buffer, not one 4 KiB read
                 // per system call (issue #244).
@@ -1522,8 +1600,8 @@ impl ConfigurableFileSystemObjectStore {
 
         #[cfg(not(unix))]
         {
-            // Fallback for non-Unix systems
-            Ok(Bytes::from(fs::read(path).await?))
+            let _ = (path, file_size);
+            Err(direct_unsupported())
         }
     }
 
@@ -1534,25 +1612,17 @@ impl ConfigurableFileSystemObjectStore {
             fs::create_dir_all(parent).await?;
         }
 
-        if !self.config.direct_io {
-            // Fallback to normal tokio write
+        // Ordinary writes only where the caller asked for them: direct I/O off, the
+        // `min_io_size` opt-out, and an empty object, which has nothing to transfer.
+        if !self.config.direct_io || data.is_empty() || data.len() < self.config.min_io_size {
             return Self::write_file_buffered(path, data).await;
         }
 
-        // Try O_DIRECT write, fall back to regular write if it fails
-        match self.try_write_file_direct(path, data.clone()).await {
-            Ok(()) => Ok(()),
-            Err(e) if crate::direct_bounce::is_cancelled(&e) => Err(e),
-            Err(e) => {
-                PUT_FALLBACKS.fetch_add(1, Ordering::Relaxed);
-                warn!(
-                    "O_DIRECT write failed for {}, falling back to regular I/O: {}",
-                    path.display(),
-                    e
-                );
-                Self::write_file_buffered(path, data).await
-            }
-        }
+        // No fallback (#318). A failed write is not cleaned up: `O_CREAT` may already have
+        // created the file, so it can be left empty or partial.
+        self.try_write_file_direct(path, data)
+            .await
+            .map_err(|e| direct_failure("write", path, e))
     }
 
     /// Buffered write of `data` without duplicating it (`tokio::fs::write` would copy
@@ -1563,19 +1633,9 @@ impl ConfigurableFileSystemObjectStore {
         Ok(())
     }
 
-    /// Try to write file with O_DIRECT, may fail due to alignment or filesystem support
+    /// Write a non-empty file with O_DIRECT. An object below one alignment unit is zero-padded
+    /// to a block, written and truncated back by `write_all_direct`.
     async fn try_write_file_direct(&self, path: &Path, data: Bytes) -> Result<()> {
-        if data.is_empty() {
-            return Self::write_file_buffered(path, data).await;
-        }
-
-        // Only the explicit opt-out sends a small object through the page cache (default 0: never).
-        // An object below one alignment unit is zero-padded to a block, written with O_DIRECT and
-        // truncated back by `write_all_direct`.
-        if data.len() < self.config.min_io_size {
-            return Self::write_file_buffered(path, data).await;
-        }
-
         #[cfg(unix)]
         {
             let path = path.to_owned();
@@ -1595,6 +1655,8 @@ impl ConfigurableFileSystemObjectStore {
                 }
 
                 let open = || {
+                    #[cfg(test)]
+                    crate::direct_fault::on_open(&path)?;
                     OpenOptions::new()
                         .write(true)
                         .create(true)
@@ -1615,12 +1677,12 @@ impl ConfigurableFileSystemObjectStore {
 
         #[cfg(not(unix))]
         {
-            // Fallback for non-Unix systems
-            Self::write_file_buffered(path, data).await
+            let _ = (path, data);
+            Err(direct_unsupported())
         }
     }
 
-    /// Read range with O_DIRECT support
+    /// Read a range: with O_DIRECT when configured, and then only with O_DIRECT (#318).
     async fn read_range_direct(
         &self,
         path: &Path,
@@ -1628,26 +1690,15 @@ impl ConfigurableFileSystemObjectStore {
         length: Option<u64>,
     ) -> Result<Bytes> {
         if !self.config.direct_io {
-            // Fallback to normal implementation
             return read_range_buffered(path, offset, length).await;
         }
-
-        // Try O_DIRECT first, fall back to regular I/O if it fails
-        match self.try_read_range_direct(path, offset, length).await {
-            Ok(data) => Ok(data), // Already Bytes now (v0.9.9+)
-            Err(e) => {
-                warn!(
-                    "O_DIRECT range read failed for {}, falling back to regular I/O: {}",
-                    path.display(),
-                    e
-                );
-                // Fall back to regular I/O
-                read_range_buffered(path, offset, length).await
-            }
-        }
+        self.try_read_range_direct(path, offset, length)
+            .await
+            .map_err(|e| direct_failure("range read", path, e))
     }
 
-    /// Try to read file range with O_DIRECT, may fail due to alignment or filesystem support
+    /// Read a file range through an aligned buffer. The request is clamped to the file, as on
+    /// `file://`: an offset at or past the end is empty, a length past the end stops there.
     ///
     /// **v0.9.9 Enhancement**: Uses buffer pool to eliminate allocation churn
     /// - Borrows aligned buffer from pool (reused across operations)
@@ -1674,7 +1725,8 @@ impl ConfigurableFileSystemObjectStore {
     /// With `*window == Some(w)` the requested bytes are copied into the START of `w` (the one
     /// O_DIRECT bounce copy: the aligned read buffer, pooled or owned, to an unaligned
     /// destination) and the result is `Filled(n)`; `w` is put back into `*window` whatever the
-    /// outcome, success or error, so the caller can retry. With `None` the result is `Bytes`.
+    /// outcome, success or error. With `None` the result is `Bytes`.
+    #[cfg(unix)]
     async fn try_read_range_direct_into(
         &self,
         path: &Path,
@@ -1684,33 +1736,20 @@ impl ConfigurableFileSystemObjectStore {
     ) -> Result<RangeRead> {
         // O_DIRECT range read requires careful alignment
         let alignment = self.alignment() as u64;
+        // Clamp to the file BEFORE anything is allocated: `length` may be `u64::MAX`. A file
+        // that cannot be statted is an error, never a panic or an underflow (#156).
+        let file_size = blocking_io(|| std::fs::metadata(path))?.len();
+        let read_length = length
+            .unwrap_or(u64::MAX)
+            .min(file_size.saturating_sub(offset));
+        if read_length == 0 {
+            return Ok(match window {
+                Some(_) => RangeRead::Filled(0),
+                None => RangeRead::Bytes(Bytes::new()),
+            });
+        }
         let aligned_offset = (offset / alignment) * alignment;
         let offset_adjustment = (offset - aligned_offset) as usize;
-
-        // audit #156 bug 6.1 (C6): previously `std::fs::metadata(path)
-        // .unwrap()` panicked on any stat failure (most notably the
-        // TOCTOU window where a caller's earlier `path.exists()` check
-        // passed but the file was unlinked before this call runs), and
-        // `metadata.len() - offset` underflowed (u64) whenever `offset`
-        // exceeded the file's actual size. Both are now clean errors.
-        let read_length = match length {
-            Some(len) => len,
-            None => {
-                let metadata = fs::metadata(path).await.map_err(|e| {
-                    anyhow::anyhow!(
-                        "failed to stat {} for a to-end-of-file range read: {e}",
-                        path.display()
-                    )
-                })?;
-                metadata.len().checked_sub(offset).ok_or_else(|| {
-                    anyhow::anyhow!(
-                        "range offset {offset} exceeds file size {} for {}",
-                        metadata.len(),
-                        path.display()
-                    )
-                })?
-            }
-        };
 
         // Checked arithmetic: a huge offset/length must be an error, not a wrapped size.
         let too_big =
@@ -1735,7 +1774,14 @@ impl ConfigurableFileSystemObjectStore {
         let mut private_permit: Option<tokio::sync::OwnedSemaphorePermit> = None;
         match &self.config.buffer_pool {
             Some(pool) if aligned_length <= pool.buffer_len() => {
-                lease = Some(pool.take().await?);
+                let buf = pool.take().await?;
+                // A pool built with a smaller alignment than a page cannot take a direct read.
+                if check_direct_alignment(buf.as_ptr() as usize, 0, 0).is_ok() {
+                    lease = Some(buf);
+                } else {
+                    drop(buf);
+                    own = Some(AlignedBuf::new(aligned_length, self.alignment())?);
+                }
             }
             Some(pool) => {
                 trace!(
@@ -1754,10 +1800,8 @@ impl ConfigurableFileSystemObjectStore {
         // that OWNS the buffer (and so the pool permit): the kernel is the only writer, nothing
         // zero-fills a fresh buffer first, and a cancelled future cannot hand the buffer back to
         // the pool while the read is still running.
-        #[cfg(unix)]
         {
             use crate::direct_bounce::SendPtr;
-            use std::os::unix::fs::OpenOptionsExt;
 
             let path = path.to_owned();
             let direct = self.config.direct_io;
@@ -1773,37 +1817,37 @@ impl ConfigurableFileSystemObjectStore {
                     #[cfg(test)]
                     range_read_hold::hold_if_armed(&path);
                     let result = (|| -> Result<RangeRead> {
-                        let mut options = std::fs::OpenOptions::new();
-                        options.read(true);
-                        if direct {
-                            options.custom_flags(libc::O_DIRECT);
-                        }
-                        let file = options.open(&path)?;
+                        let file = if direct {
+                            crate::file_get_into::open_direct(&path)?
+                        } else {
+                            std::fs::File::open(&path)?
+                        };
+                        // What the file holds now (it may have changed since it was clamped).
+                        let now = file.metadata()?.len().saturating_sub(offset);
+                        let want = usize::try_from(now).map_or(want_len, |now| want_len.min(now));
                         let ptr = match (own.as_mut(), lease.as_deref_mut()) {
                             (Some(o), _) => o.as_mut_ptr(),
                             (None, Some(l)) => l.as_mut_ptr(),
                             (None, None) => bail!("internal error: no range-read buffer"),
                         };
-                        // Loop until the aligned range is filled or EOF: one read() may return far less
-                        // than requested (O_DIRECT imposes per-call limits).
-                        let mut bytes_read = 0usize;
-                        while bytes_read < aligned_length {
-                            // SAFETY: `[bytes_read, aligned_length)` lies inside the buffer.
-                            let dst = SendPtr(unsafe { ptr.add(bytes_read) });
-                            let n = pread_raw(
+                        // SAFETY: the buffer holds `aligned_length` bytes.
+                        let bytes_read = unsafe {
+                            read_until(
                                 &file,
-                                dst,
-                                aligned_length - bytes_read,
-                                aligned_offset + bytes_read as u64,
-                            )?;
-                            if n == 0 {
-                                break; // EOF
-                            }
-                            bytes_read += n;
+                                SendPtr(ptr),
+                                aligned_length,
+                                aligned_offset,
+                                offset_adjustment + want,
+                            )?
+                        };
+                        // Never short data: the file shrank while it was being read.
+                        if bytes_read < offset_adjustment + want && want > 0 {
+                            let got = bytes_read.saturating_sub(offset_adjustment);
+                            return Err(shrank(got as u64, want as u64).into());
                         }
                         // The requested subrange: only bytes the kernel wrote ([0, bytes_read)).
                         let start = offset_adjustment.min(bytes_read);
-                        let end = start.saturating_add(want_len).min(bytes_read);
+                        let end = start.saturating_add(want).min(bytes_read);
                         if let Some(w) = win.as_mut() {
                             // The caller's window (the range engine's segment of its master
                             // buffer): the O_DIRECT bounce copy, made ONCE, straight from the
@@ -1855,54 +1899,25 @@ impl ConfigurableFileSystemObjectStore {
             *window = win;
             result
         }
+    }
 
-        #[cfg(not(unix))]
-        {
-            let aligned: &mut AlignedBuf = match (own.as_mut(), lease.as_deref_mut()) {
-                (Some(o), _) => o,
-                (None, Some(l)) => l,
-                (None, None) => bail!("internal error: no range-read buffer"),
-            };
-            let options = self.create_open_options(true, false);
-            let mut file = options.open(path).await?;
-            file.seek(std::io::SeekFrom::Start(aligned_offset)).await?;
-            let mut bytes_read = 0;
-            while bytes_read < aligned_length {
-                let n = file
-                    .read(&mut aligned.as_mut_slice()[bytes_read..aligned_length])
-                    .await?;
-                if n == 0 {
-                    break;
-                }
-                bytes_read += n;
-            }
-            let start = offset_adjustment.min(bytes_read);
-            let end = start.saturating_add(read_length as usize).min(bytes_read);
-            if let Some(buf) = own.take() {
-                // Rule #1: an owned (non-pooled) buffer is handed out as a slice, not copied.
-                return Ok(RangeRead::Bytes(Bytes::from_owner(AlignedBytes {
-                    buf,
-                    start,
-                    len: end - start,
-                })));
-            }
-            // Pooled buffer: returns to the pool, so the subrange is copied out (see the unix
-            // path above).
-            let Some(aligned) = lease.as_deref() else {
-                bail!("internal error: no range-read buffer");
-            };
-            let mut out = BytesMut::with_capacity(end - start);
-            out.extend_from_slice(&aligned.as_slice()[start..end]);
-            Ok(RangeRead::Bytes(out.freeze()))
-        }
+    /// Without O_DIRECT a `direct://` range read is refused, never done buffered (#318).
+    #[cfg(not(unix))]
+    async fn try_read_range_direct_into(
+        &self,
+        _path: &Path,
+        _offset: u64,
+        _length: Option<u64>,
+        _window: &mut Option<BytesMut>,
+    ) -> Result<RangeRead> {
+        Err(direct_unsupported())
     }
 
     /// The `O_DIRECT` range-engine download (unix): O_DIRECT needs an aligned destination, and
     /// the engine's master buffer is not aligned, so each range is read into an aligned buffer
     /// (pooled or owned) and copied ONCE into its window of the master buffer: the O_DIRECT
     /// bounce copy for unaligned memory, unavoidable and made exactly once (no intermediate
-    /// `Bytes`). A failed O_DIRECT read falls back to buffered I/O straight into the window, as
-    /// `get_range` falls back.
+    /// `Bytes`). A failed O_DIRECT read fails the download with that error (#318).
     #[cfg(unix)]
     async fn o_direct_range_download(
         &self,
@@ -1912,39 +1927,36 @@ impl ConfigurableFileSystemObjectStore {
     ) -> Result<(Bytes, crate::range_engine_generic::RangeDownloadStats)> {
         let store = self.clone();
         let path = Self::uri_to_path(uri)?;
-        let fill_range = move |offset: u64, window: BytesMut| {
-            let store = store.clone();
-            let path = path.clone();
-            async move {
-                let want = window.len() as u64;
-                let mut slot = Some(window);
-                let attempt = store
-                    .try_read_range_direct_into(&path, offset, Some(want), &mut slot)
-                    .await;
-                match attempt {
-                    Ok(RangeRead::Filled(n)) => match slot.take() {
-                        Some(window) => Ok((window, n)),
-                        None => bail!("internal error: the range window was lost"),
-                    },
-                    Ok(RangeRead::Bytes(_)) => {
-                        bail!("internal error: a window read returned bytes")
-                    }
-                    Err(e) => {
-                        warn!(
-                            "O_DIRECT range read failed for {}, falling back to regular I/O: {}",
-                            path.display(),
-                            e
-                        );
-                        let Some(mut window) = slot.take() else {
-                            return Err(e);
-                        };
-                        tokio::task::spawn_blocking(move || -> Result<(BytesMut, usize)> {
-                            let file = std::fs::File::open(&path)?;
-                            let read =
-                                crate::file_store::read_full_at_std(&file, &mut window, offset)?;
-                            Ok((window, read))
-                        })
-                        .await?
+        // The engine reports a failed range as text, which would lose the OS error: keep the
+        // first one here and return it.
+        let failure: Arc<std::sync::Mutex<Option<anyhow::Error>>> = Arc::default();
+        let fill_range = {
+            let (path, failure) = (path.clone(), Arc::clone(&failure));
+            move |offset: u64, window: BytesMut| {
+                let store = store.clone();
+                let path = path.clone();
+                let failure = Arc::clone(&failure);
+                async move {
+                    let want = window.len() as u64;
+                    let mut slot = Some(window);
+                    let read = store
+                        .try_read_range_direct_into(&path, offset, Some(want), &mut slot)
+                        .await;
+                    match read {
+                        Ok(RangeRead::Filled(n)) => match slot.take() {
+                            Some(window) => Ok((window, n)),
+                            None => bail!("internal error: the range window was lost"),
+                        },
+                        Ok(RangeRead::Bytes(_)) => {
+                            bail!("internal error: a window read returned bytes")
+                        }
+                        Err(e) => {
+                            failure
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .get_or_insert(e);
+                            bail!("range read failed")
+                        }
                     }
                 }
             }
@@ -1952,24 +1964,25 @@ impl ConfigurableFileSystemObjectStore {
         engine
             .download_into_master(object_size, false, fill_range, None)
             .await
+            .map_err(|engine_error| {
+                let cause = failure
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .take()
+                    .unwrap_or(engine_error);
+                direct_failure("range read", &path, cause)
+            })
     }
 
-    /// Non-unix: each range through `get_range`; the engine copies it into its window.
+    /// Without O_DIRECT a `direct://` download is refused, never done buffered (#318).
     #[cfg(not(unix))]
     async fn o_direct_range_download(
         &self,
-        engine: &RangeEngine,
-        uri: &str,
-        object_size: u64,
+        _engine: &RangeEngine,
+        _uri: &str,
+        _object_size: u64,
     ) -> Result<(Bytes, crate::range_engine_generic::RangeDownloadStats)> {
-        let store = self.clone();
-        let uri_owned = uri.to_string();
-        let get_range_fn = move |offset: u64, length: u64| {
-            let store = store.clone();
-            let uri = uri_owned.clone();
-            async move { store.get_range(&uri, offset, Some(length)).await }
-        };
-        engine.download(object_size, get_range_fn, None).await
+        Err(direct_unsupported())
     }
 
     /// Get file using RangeEngine for concurrent downloads
@@ -2184,7 +2197,7 @@ impl ObjectStore for ConfigurableFileSystemObjectStore {
         );
 
         // A local file has no parts: "multipart" is the same single write as `put`, with
-        // the same large aligned O_DIRECT writes and buffered fallback. (It used to write
+        // the same large aligned O_DIRECT writes and the same errors. (It used to write
         // `part_size` chunks - 4 KiB by default - each zero-padded to the alignment, which
         // also put padding INSIDE the file when `part_size` was not an alignment multiple.)
         self.put(uri, data).await
@@ -2626,7 +2639,7 @@ mod try_read_range_direct_tests {
     }
 
     #[tokio::test]
-    async fn offset_past_eof_is_a_clean_error_not_an_underflow_panic() {
+    async fn offset_past_eof_is_empty_not_an_underflow_panic() {
         let temp_dir = tempfile::TempDir::new().unwrap();
         let path = temp_dir.path().join("small.dat");
         tokio::fs::write(&path, vec![0u8; 100]).await.unwrap();
@@ -2634,22 +2647,18 @@ mod try_read_range_direct_tests {
 
         let result = store.try_read_range_direct(&path, 1_000_000, None).await;
         assert!(
-            result.is_err(),
-            "offset (1_000_000) exceeding the file's actual size (100 bytes) must be a clean \
-             Err, not a `metadata.len() - offset` u64 underflow panic"
+            result.expect("empty, as on file://").is_empty(),
+            "offset (1_000_000) exceeding the file's actual size (100 bytes) is an empty result, \
+             not a `metadata.len() - offset` u64 underflow panic"
         );
     }
 
     #[tokio::test]
     async fn offset_within_file_size_still_works() {
-        // Sanity check: the fix must not break the normal case. Uses the
-        // public get_range() API (which has its own fallback-to-regular-
-        // I/O path when O_DIRECT isn't usable on the backing filesystem,
-        // e.g. tmpfs) rather than calling the private O_DIRECT-only
-        // try_read_range_direct() directly, so this test is meaningful
-        // regardless of the test environment's O_DIRECT support.
+        // Sanity check: the fix must not break the normal case. A buffered store, so that the
+        // test means the same on a filesystem without O_DIRECT.
         let temp_dir = tempfile::TempDir::new().unwrap();
-        let store = ConfigurableFileSystemObjectStore::with_direct_io();
+        let store = ConfigurableFileSystemObjectStore::new(FileSystemConfig::default());
         let uri = format!("file://{}/normal.dat", temp_dir.path().to_str().unwrap());
         let data = vec![0xABu8; 4096];
         store.put(&uri, Bytes::from(data)).await.unwrap();
@@ -3009,7 +3018,7 @@ mod path_to_uri_scheme_tests {
 mod direct_io_chunking_tests {
     //! Issue #244: a `direct://` PUT wrote ONE 4 KiB block per `write()` (512 MiB took 45 s).
     //! The planner tests are the structural proof (how many system calls, how large); the
-    //! round-trip tests use a REAL O_DIRECT file (no buffered fallback in between).
+    //! round-trip tests use a REAL O_DIRECT file.
     use super::*;
     use crate::constants::{DEFAULT_DIRECT_IO_BOUNCE_SIZE, DEFAULT_DIRECT_IO_WRITER_STAGING_SIZE};
     use crate::direct_bounce::{GetStrategy, PutStrategy, NEVER_CANCELLED};
@@ -3413,9 +3422,9 @@ mod direct_io_chunking_tests {
         }
 
         /// A file that is shorter than its size claims (it shrank) is an error in every GET
-        /// strategy, so the caller's buffered fallback re-reads it.
+        /// strategy, never short data.
         #[test]
-        fn a_file_that_shrank_is_an_error_so_the_buffered_fallback_rereads() {
+        fn a_file_that_shrank_is_an_error_in_every_get_strategy() {
             let Some(d) = dir() else { return };
             let path = d.path().join("s.bin");
             std::fs::write(&path, pattern(8 * MIB)).unwrap();
@@ -3474,7 +3483,7 @@ mod direct_io_chunking_tests {
             drop(file);
             assert_eq!(std::fs::read(&path).unwrap(), raw);
 
-            // Every allocation fails: an error the caller turns into the buffered fallback.
+            // Every allocation fails: an error, which `put` returns.
             let path = d.path().join("b.bin");
             let file = open_direct_write(&path);
             let never = |len: usize, align: usize| Err(AlignedAllocError { len, align });
@@ -3673,10 +3682,10 @@ mod direct_io_chunking_tests {
             assert_eq!(part.as_ref(), &raw[1000..6000]);
         }
 
-        /// Round 3, item 7: offset + length arithmetic is checked: an absurd range is an error,
-        /// not a wrapped size (debug builds used to panic on the overflow).
+        /// Round 3, item 7: offset + length arithmetic is checked: an absurd length is clamped
+        /// to the end of the file, not a wrapped size (debug builds used to panic on the overflow).
         #[tokio::test]
-        async fn absurd_range_is_an_error_not_an_overflow() {
+        async fn absurd_range_is_clamped_not_an_overflow() {
             let Some(d) = dir() else { return };
             let store = ConfigurableFileSystemObjectStore::new(FileSystemConfig {
                 direct_io: true,
@@ -3684,11 +3693,11 @@ mod direct_io_chunking_tests {
             });
             let path = d.path().join("r.bin");
             std::fs::write(&path, pattern(MIB)).unwrap();
-            let e = store
+            let got = store
                 .try_read_range_direct(&path, 4097, Some(u64::MAX))
                 .await
-                .expect_err("range of u64::MAX bytes");
-            assert!(e.to_string().contains("too large"), "{e}");
+                .expect("clamped, as on file://");
+            assert_eq!(got.as_ref(), &pattern(MIB)[4097..]);
         }
     }
 }
@@ -3725,3 +3734,40 @@ mod write_chunk_cancel_tests {
         Box::new(writer).finalize().await.expect("finalize");
     }
 }
+
+/// Direct I/O needs page-aligned addresses, lengths and offsets (and 4 KiB-sector devices refuse
+/// less): whatever is configured, `direct://` never aligns to less than the system page size.
+#[cfg(test)]
+mod direct_alignment_tests {
+    use super::*;
+
+    #[test]
+    fn the_direct_alignment_is_never_below_a_page() {
+        let page = system_page_size();
+        for configured in [
+            0,
+            1,
+            512,
+            1000,
+            page - 1,
+            page,
+            page + 1,
+            3 * page,
+            16 * page,
+        ] {
+            let store = ConfigurableFileSystemObjectStore::new(FileSystemConfig {
+                direct_io: true,
+                alignment: configured,
+                ..FileSystemConfig::default()
+            });
+            let got = store.alignment();
+            assert!(got >= page, "{configured}: {got}");
+            assert!(got >= configured, "{configured}: {got}");
+            assert!(got.is_power_of_two(), "{configured}: {got}");
+        }
+    }
+}
+
+#[cfg(all(test, unix))]
+#[path = "file_store_direct_318_tests.rs"]
+mod no_buffered_fallback_tests;
