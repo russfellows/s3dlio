@@ -586,3 +586,36 @@ async fn a_configured_alignment_below_a_page_still_sends_whole_pages() {
         assert!(std::fs::read(&streamed).unwrap() == data);
     }
 }
+
+/// `test_direct_io_support` says yes where an aligned O_DIRECT write works (callers depend on it
+/// now that nothing falls back), also when many run at once, and leaves no file behind and no
+/// file of the caller's touched.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_o_direct_probe_answers_yes_where_o_direct_works() {
+    let Some(dir) = odirect_dir() else { return };
+    // The fixed name the probe used to write (and then remove).
+    let callers = dir.path().join(".test_direct_io");
+    std::fs::write(&callers, b"mine").unwrap();
+
+    let probes: Vec<_> = (0..64)
+        .map(|_| {
+            let dir = dir.path().to_path_buf();
+            tokio::spawn(async move {
+                ConfigurableFileSystemObjectStore::test_direct_io_support(&dir).await
+            })
+        })
+        .collect();
+    let mut refused = 0;
+    for probe in probes {
+        refused += usize::from(!probe.await.unwrap());
+    }
+    assert_eq!(refused, 0, "of 64 probes on a directory that does O_DIRECT");
+
+    assert_eq!(std::fs::read(&callers).unwrap(), b"mine");
+    let mut left: Vec<_> = std::fs::read_dir(dir.path())
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    left.sort();
+    assert_eq!(left, [".test_direct_io", "probe"]);
+}

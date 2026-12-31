@@ -339,6 +339,38 @@ pub fn direct_io_counters() -> DirectIoCounters {
     }
 }
 
+/// One aligned O_DIRECT write to a new file in `dir`, which is removed again. The name is unique,
+/// so probes running at once (also from other processes) do not meet.
+#[cfg(unix)]
+fn probe_direct_io(dir: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::OpenOptionsExt;
+    static PROBES: AtomicU64 = AtomicU64::new(0);
+
+    let since_epoch = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    let probe = dir.join(format!(
+        ".s3dlio-o_direct-probe-{}-{}-{}",
+        std::process::id(),
+        since_epoch.as_nanos(),
+        PROBES.fetch_add(1, Ordering::Relaxed)
+    ));
+    let page = system_page_size();
+    let block = AlignedBuf::new_zeroed(page, page).map_err(std::io::Error::other)?;
+    let written = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .custom_flags(libc::O_DIRECT)
+        .open(&probe)
+        .and_then(|file| write_all_at(&file, block.as_slice(), 0));
+    // `O_CREAT` can create the file although the open then fails: remove it in every case (but
+    // never a file that was there before).
+    if !matches!(&written, Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists) {
+        let _ = std::fs::remove_file(&probe);
+    }
+    written
+}
+
 /// The error of a failed O_DIRECT transfer: the operation and the path, with the cause (and its
 /// OS error number) kept underneath, so `{:#}` reads
 /// "O_DIRECT write failed for /x/y: Invalid argument (os error 22)". A cancelled transfer is not
@@ -1410,46 +1442,21 @@ impl ConfigurableFileSystemObjectStore {
         Self::new(FileSystemConfig::high_performance())
     }
 
-    /// Test if the filesystem at the given path supports O_DIRECT
+    /// Test if the filesystem at the given path supports O_DIRECT: write one aligned page to a
+    /// new file of its own there, and remove it. `direct://` has no buffered fallback, so a
+    /// caller that wants to choose `file://` instead can ask here first.
     pub async fn test_direct_io_support(path: &Path) -> bool {
         #[cfg(unix)]
         {
-            // Create a test file to check O_DIRECT support
-            let test_path = path.join(".test_direct_io");
-            let result = tokio::task::spawn_blocking(move || -> bool {
-                use std::fs::OpenOptions;
-                use std::io::Write;
-                use std::os::unix::fs::OpenOptionsExt;
-
-                // Try to create a small file with O_DIRECT
-                match OpenOptions::new()
-                    .write(true)
-                    .create(true)
-                    .truncate(true)
-                    .custom_flags(libc::O_DIRECT)
-                    .open(&test_path)
-                {
-                    Ok(mut file) => {
-                        // Try to write aligned data
-                        let page_size = get_system_page_size();
-                        let test_data = vec![0u8; page_size];
-                        let write_result = file.write_all(&test_data);
-
-                        // Clean up test file
-                        let _ = std::fs::remove_file(&test_path);
-
-                        write_result.is_ok()
-                    }
-                    Err(_) => false,
-                }
-            })
-            .await;
-
-            result.unwrap_or(false)
+            let dir = path.to_path_buf();
+            tokio::task::spawn_blocking(move || probe_direct_io(&dir).is_ok())
+                .await
+                .unwrap_or(false)
         }
 
         #[cfg(not(unix))]
         {
+            let _ = path;
             false // O_DIRECT not supported on non-Unix systems
         }
     }

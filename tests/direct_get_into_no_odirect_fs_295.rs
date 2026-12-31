@@ -138,6 +138,12 @@ async fn a_filesystem_that_refuses_o_direct_fails_every_direct_transfer() {
         assert_eq!(head.size, len as u64);
     }
 
+    // The support probe says no here, and leaves nothing behind (`O_CREAT` makes its file before
+    // the refusal).
+    let empty = tempfile::tempdir_in(dir).unwrap();
+    assert!(!ConfigurableFileSystemObjectStore::test_direct_io_support(empty.path()).await);
+    assert_eq!(std::fs::read_dir(empty.path()).unwrap().count(), 0);
+
     let after = direct_io_counters();
     assert_eq!(before, after, "no transfer, and no fallback, was counted");
 
