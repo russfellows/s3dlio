@@ -30,7 +30,7 @@ mod odirect;
 struct CountingAlloc {
     armed: AtomicBool,
     total: AtomicUsize,
-    /// When set, 4096-aligned allocations of exactly `POOL_BUFFER` bytes are not counted: they
+    /// When set, allocations of a pool buffer's layout are not counted: they
     /// are the buffers of a buffer pool, which grows on demand at moments the test cannot pin
     /// down (they are reused, not per-range copies).
     ignore_pool_buffers: AtomicBool,
@@ -48,8 +48,9 @@ impl CountingAlloc {
 
     fn add_layout(&self, layout: &Layout) {
         if self.ignore_pool_buffers.load(Ordering::Relaxed)
-            && layout.align() == 4096
-            && layout.size() == POOL_BUFFER
+            // A page-aligned buffer is asked for a page larger, pointer aligned only.
+            && layout.align() == std::mem::align_of::<usize>()
+            && layout.size() == POOL_BUFFER + 4096
         {
             return;
         }
@@ -98,6 +99,8 @@ const MIB: usize = 1024 * 1024;
 const SLACK: usize = 256 * 1024;
 
 fn arm() {
+    // Recycling off: a recycled buffer is not allocated, so it would not be counted.
+    s3dlio::memory::set_buffer_reserve_limit(0);
     ALLOC.total.store(0, Ordering::SeqCst);
     ALLOC.armed.store(true, Ordering::SeqCst);
 }

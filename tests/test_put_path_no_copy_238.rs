@@ -150,12 +150,16 @@ async fn assert_put_does_not_copy(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn file_put_makes_no_owned_copy() {
+    // Recycling off: a recycled buffer is not allocated, so it would not be counted.
+    s3dlio::memory::set_buffer_reserve_limit(0);
     let store = FileSystemObjectStore::new();
     assert_put_does_not_copy(&store, "file", FILE_PAYLOAD, 0, false).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn direct_put_of_an_unaligned_source_uses_only_the_bounded_pool() {
+    // Recycling off: a recycled buffer is not allocated, so it would not be counted.
+    s3dlio::memory::set_buffer_reserve_limit(0);
     let store = ConfigurableFileSystemObjectStore::new(direct_config());
     // The whole pool (every NUMA node of the host): nodes x pairs x 2 buffers of the configured size.
     let pool = s3dlio::direct_bounce::bounce_memory_cap();
@@ -170,6 +174,8 @@ async fn direct_put_of_an_unaligned_source_uses_only_the_bounded_pool() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn direct_put_of_a_page_aligned_source_makes_no_copy() {
+    // Recycling off: a recycled buffer is not allocated, so it would not be counted.
+    s3dlio::memory::set_buffer_reserve_limit(0);
     let store = ConfigurableFileSystemObjectStore::new(direct_config());
     assert_put_does_not_copy(&store, "direct", DIRECT_PAYLOAD, 0, true).await;
 }

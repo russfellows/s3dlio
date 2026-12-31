@@ -188,6 +188,8 @@ fn assert_output_matches(total_size: usize, chunk_size: usize, bytes: &Bytes) {
 /// peak, so it cleanly separates the two.
 #[tokio::test(flavor = "current_thread")]
 async fn range_engine_download_peak_memory_bounded() {
+    // Recycling off: a recycled buffer is not allocated, so it would not be counted.
+    s3dlio::memory::set_buffer_reserve_limit(0);
     let chunk_size: usize = 1024 * 1024;
     let n_ranges: usize = 32;
     let total_size: usize = chunk_size * n_ranges;

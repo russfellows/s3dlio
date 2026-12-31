@@ -318,11 +318,9 @@ fn start_sweeper(seen: u64) {
 fn sweep_until_empty(me: u64) {
     loop {
         std::thread::sleep(SWEEP_EVERY);
-        let expired = RESERVE.free_expired(Instant::now());
-        let over = RESERVE.trim_to(limit_bytes());
-        if expired || over {
-            release_to_system();
-        }
+        // What is freed here was mapped on its own, so freeing it returns it to the system.
+        RESERVE.free_expired(Instant::now());
+        RESERVE.trim_to(limit_bytes());
         if RESERVE.idle_bytes() == 0 {
             SWEEPER.store(0, Ordering::Relaxed);
             // Something given back between the two lines above gets its own look.
@@ -337,15 +335,6 @@ fn sweep_until_empty(me: u64) {
     }
 }
 
-/// Freed memory may stay with the allocator, in its arenas: ask it to give the pages back.
-fn release_to_system() {
-    #[cfg(all(target_os = "linux", target_env = "gnu"))]
-    // SAFETY: no preconditions; it takes the allocator's own locks.
-    unsafe {
-        libc::malloc_trim(0);
-    }
-}
-
 /// The bound, once known (`usize::MAX`: not yet).
 static LIMIT: AtomicUsize = AtomicUsize::new(usize::MAX);
 
@@ -353,9 +342,7 @@ static LIMIT: AtomicUsize = AtomicUsize::new(usize::MAX);
 /// new bound is freed now.
 pub(crate) fn set_limit_bytes(bytes: usize) {
     LIMIT.store(bytes.min(usize::MAX - 1), Ordering::Relaxed);
-    if RESERVE.trim_to(bytes) {
-        release_to_system();
-    }
+    RESERVE.trim_to(bytes);
 }
 
 /// The most that is kept idle: `S3DLIO_BUFFER_RESERVE_MB` if set (0 turns the reserve off), else

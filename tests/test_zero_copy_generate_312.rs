@@ -49,6 +49,8 @@ static ALLOCATOR: Counting = Counting;
 
 /// The most bytes alive at once while `f` ran, in MiB.
 fn peak_mib<T>(f: impl FnOnce() -> T) -> (f64, T) {
+    // Recycling off: a recycled buffer is not allocated, so it would not be counted.
+    s3dlio::memory::set_buffer_reserve_limit(0);
     LIVE.store(0, Ordering::Relaxed);
     PEAK.store(0, Ordering::Relaxed);
     TRACKING.store(true, Ordering::Relaxed);
