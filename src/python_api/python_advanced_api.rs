@@ -5,6 +5,7 @@
 
 #![allow(unsafe_op_in_unsafe_fn)]
 
+use crate::memory::PageZeroed;
 use bytes::Bytes;
 use pyo3::exceptions::PyRuntimeError;
 use pyo3::ffi;
@@ -12,7 +13,6 @@ use pyo3::prelude::*;
 use pyo3::types::{PyAny, PyDict, PyDictMethods};
 use pyo3::Bound;
 use std::os::raw::c_char;
-use std::ptr::NonNull;
 
 // Project crates
 use crate::multipart::{MultipartUploadConfig, MultipartUploadSink};
@@ -125,69 +125,19 @@ impl HeldExports {
 // reserve(): the owned allocation and its buffer exporter
 // ---------------------------------------------------------------------------
 
-/// The zero-filled allocation behind a `reserve()`: a fixed block of bytes that is never moved,
-/// resized or reused, and is freed exactly once, when the LAST owner is gone.
+/// The zero-filled allocation behind a `reserve()` or an `aligned_buffer()`: a fixed block of
+/// bytes starting on a page that is never moved, resized or reused, and is freed exactly once,
+/// when the LAST owner is gone.
 ///
 /// Owners are `Arc` clones: the writer (while the reservation is pending), the
 /// [`PyReservedBuffer`] exporter that every memoryview points at, and the zero-copy `Bytes` that
 /// `commit()` hands to the upload. Nothing else frees or reallocates it, which is what lets a
 /// view outlive `commit()`, `close()`, `abort()` and the writer itself.
 ///
-/// It is a raw allocation rather than a `Vec` so that nothing (a `shrink_to_fit`, a `push`) can
-/// ever relocate it while a Python view or an in-flight part still points into it, and so that
-/// an allocation failure is an error to report, not an abort.
-pub(crate) struct ReservedBlock {
-    ptr: NonNull<u8>,
-    len: usize,
-}
-
-// SAFETY: a plain heap allocation of bytes with no thread affinity; it stays allocated (never
-// moved or freed) while any owner lives. Sharing it across threads is sound only under the
-// documented contract of `reserve()`, the same as for a borrowed `write()`: the caller does not
-// write through a retained view while the committed payload is in flight. Keeping the allocation
-// alive does not make such a concurrent write harmless (it is a data race on the bytes the
-// upload reads), and a payload checksum is not guaranteed to detect it.
-unsafe impl Send for ReservedBlock {}
-unsafe impl Sync for ReservedBlock {}
-
-impl ReservedBlock {
-    /// A zero-filled block of `size` bytes, or `None` when the size cannot be allocated.
-    fn zeroed(size: usize) -> Option<Self> {
-        if size == 0 {
-            // Nothing to allocate (and a zero-size allocation is not allowed): a dangling,
-            // well-aligned pointer is valid for a zero-length view.
-            return Some(Self {
-                ptr: NonNull::dangling(),
-                len: 0,
-            });
-        }
-        let layout = std::alloc::Layout::array::<u8>(size).ok()?;
-        // SAFETY: `layout` has a non-zero size.
-        let raw = unsafe { std::alloc::alloc_zeroed(layout) };
-        NonNull::new(raw).map(|ptr| Self { ptr, len: size })
-    }
-
-    pub(crate) fn len(&self) -> usize {
-        self.len
-    }
-
-    pub(crate) fn as_ptr(&self) -> *mut u8 {
-        self.ptr.as_ptr()
-    }
-}
-
-impl Drop for ReservedBlock {
-    fn drop(&mut self) {
-        if self.len == 0 {
-            return;
-        }
-        // The layout was valid when the block was allocated, so it is valid again here.
-        if let Ok(layout) = std::alloc::Layout::array::<u8>(self.len) {
-            // SAFETY: `ptr` came from `alloc_zeroed` with this exact layout and is freed once.
-            unsafe { std::alloc::dealloc(self.ptr.as_ptr(), layout) };
-        }
-    }
-}
+/// It is not a `Vec`, so that nothing (a `shrink_to_fit`, a `push`) can ever relocate it while a
+/// Python view or an in-flight part still points into it, and so that an allocation failure is
+/// an error to report, not an abort.
+pub(crate) type ReservedBlock = PageZeroed;
 
 /// `Bytes` owner that shares a [`ReservedBlock`]: how `commit()` gives the upload the reserved
 /// memory without copying it. Dropping the last `Bytes` slice drops this reference.
@@ -199,7 +149,7 @@ impl AsRef<[u8]> for ReservedOwner {
         // this `Arc` lives. The shared slice is sound only while nobody writes to those bytes:
         // `reserve()`'s contract forbids writing through a view after `commit()` (see the
         // `Send`/`Sync` note on `ReservedBlock`).
-        unsafe { std::slice::from_raw_parts(self.0.as_ptr(), self.0.len()) }
+        (*self.0).as_ref()
     }
 }
 
@@ -218,8 +168,13 @@ pub struct PyReservedBuffer {
 }
 
 impl PyReservedBuffer {
+    /// The first byte of the block.
+    pub(crate) fn data_ptr(&self) -> *mut u8 {
+        self.block.as_ptr()
+    }
+
     fn new(block: Arc<ReservedBlock>) -> Self {
-        // A `Vec`-sized allocation never exceeds `isize::MAX` (`Layout::array` rejects it).
+        // An allocation never exceeds `isize::MAX` (`Layout::array` rejects it).
         let shape_len = block.len() as isize;
         Self { block, shape_len }
     }
@@ -282,6 +237,20 @@ impl PyReservedBuffer {
     /// Nothing to release: CPython drops the reference taken in `__getbuffer__`, and the
     /// allocation is freed only when no owner is left.
     unsafe fn __releasebuffer__(&self, _view: *mut ffi::Py_buffer) {}
+}
+
+/// A writable buffer of `size` zero bytes that starts on a page.
+///
+/// It has the buffer protocol (`memoryview(buf)`, `np.frombuffer(buf, np.uint8)`), can be filled
+/// by `generate_into_buffer()` or `get_into_async()`, and passed to `put_bytes()`, all without a
+/// copy, `direct://` included. The memory lives as long as the object or any view of it.
+/// `MemoryError` when the size cannot be allocated.
+#[pyfunction]
+pub fn aligned_buffer(py: Python<'_>, size: usize) -> PyResult<Py<PyReservedBuffer>> {
+    let block = py.detach(|| ReservedBlock::new(size)).ok_or_else(|| {
+        pyo3::exceptions::PyMemoryError::new_err(format!("cannot allocate {size} bytes"))
+    })?;
+    Py::new(py, PyReservedBuffer::new(Arc::new(block)))
 }
 
 /// Streaming S3 multipart uploader.
@@ -649,7 +618,7 @@ impl PyMultipartUploadWriter {
                 "reserve() called while a previous buffer is pending; call commit() first",
             ));
         }
-        let block = ReservedBlock::zeroed(size).map(Arc::new).ok_or_else(|| {
+        let block = ReservedBlock::new(size).map(Arc::new).ok_or_else(|| {
             pyo3::exceptions::PyMemoryError::new_err(format!("cannot reserve {size} bytes"))
         })?;
         let exporter = Py::new(py, PyReservedBuffer::new(Arc::clone(&block)))?;
@@ -908,6 +877,8 @@ pub fn register_advanced_functions(m: &Bound<'_, PyModule>) -> PyResult<()> {
     // Multipart upload writer
     m.add_class::<PyMultipartUploadWriter>()?;
     m.add_class::<PyReservedBuffer>()?;
+    m.add_function(wrap_pyfunction!(aligned_buffer, m)?)?;
+    m.add("PAGE_SIZE", crate::memory::page_size())?;
     m.add_function(wrap_pyfunction!(_mpu_coalesce_below, m)?)?;
 
     // TODO: Add checkpoint system when re-enabled

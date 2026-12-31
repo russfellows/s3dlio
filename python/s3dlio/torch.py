@@ -43,6 +43,14 @@ from torch.utils.data import IterableDataset, Dataset, get_worker_info  # noqa: 
 # -----------------------------------------------------------------------------
 # Small reader shim for AWS-style compatibility
 # -----------------------------------------------------------------------------
+def _aligned_copy(data):
+    """A writable, page-aligned copy of a read-only buffer (the one copy of ``writable=True``)."""
+    src = memoryview(data)
+    buf = _core.aligned_buffer(src.nbytes)
+    memoryview(buf)[:] = src
+    return buf
+
+
 class _BytesReader:
     """
     Minimal file-like wrapper around an in-memory object payload.
@@ -310,7 +318,7 @@ class ObjectStoreIterableDataset(IterableDataset):
 
                 # Default: zero-copy read-only tensor; Optional: writable with one copy
                 if self._writable:
-                    buf = bytearray(b)  # one copy → writable backing store
+                    buf = _aligned_copy(b)  # one copy → writable backing store
                     yield torch.frombuffer(memoryview(buf), dtype=torch.uint8)
                 else:
                     mv = memoryview(b)  # zero-copy, read-only
@@ -414,8 +422,8 @@ class ObjectStoreMapDataset(Dataset):
         mv = bytesview.memoryview()  # TRUE zero-copy!
 
         if self._writable:
-            # If writable is requested, we must copy to a bytearray
-            buf = bytearray(mv)
+            # If writable is requested, we must copy (into a page-aligned buffer)
+            buf = _aligned_copy(mv)
             return torch.frombuffer(memoryview(buf), dtype=torch.uint8)
 
         # Zero-copy path: memoryview directly to tensor

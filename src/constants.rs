@@ -6,6 +6,11 @@
 /// Default page size fallback when system detection fails (4096 bytes)
 pub const DEFAULT_PAGE_SIZE: usize = 4096;
 
+/// Generated objects of at least this size ask for huge pages (as dgen-data does for its own).
+pub const HUGE_PAGE_MIN_BYTES: usize = 32 * 1024 * 1024;
+/// Size of a huge page.
+pub const HUGE_PAGE_BYTES: usize = 2 * 1024 * 1024;
+
 /// Default buffer alignment for I/O operations (same as page size)
 pub const DEFAULT_BUFFER_ALIGNMENT: usize = DEFAULT_PAGE_SIZE;
 

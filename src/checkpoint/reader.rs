@@ -5,6 +5,7 @@ use super::latest::{delete_latest, read_latest, write_latest, Latest};
 use super::manifest::Manifest;
 use super::paths::KeyLayout;
 use crate::data_loader::parallel_fetch::DropCancel;
+use crate::memory::PageVec;
 use crate::object_store::{store_for_uri_with_helper_rows, ObjectStore};
 use anyhow::{Context, Result};
 use bytes::Bytes;
@@ -308,31 +309,42 @@ fn manifest_match(
 /// (no more than zstd's maximum expansion of the stored size) and the reservation is fallible:
 /// otherwise the hint is ignored and decoding proceeds without it.
 fn decode_zstd_shard(stored: &[u8]) -> Result<Bytes> {
-    use std::io::Read;
+    use zstd::zstd_safe::{DCtx, InBuffer, OutBuffer};
     /// zstd cannot expand data by more than 128 KiB per 4-byte RLE block (32768x); 65536x leaves
     /// slack for headers.
     const MAX_EXPANSION: u64 = 1 << 16;
 
-    let mut decoder = zstd::Decoder::new(stored)?;
-    let mut decompressed = Vec::new();
-    let mut presized = false;
-    if let Ok(Some(claimed)) = zstd::zstd_safe::get_frame_content_size(stored) {
-        let plausible = claimed <= (stored.len() as u64).saturating_mul(MAX_EXPANSION);
-        if let (true, Ok(claimed)) = (plausible, usize::try_from(claimed)) {
-            // A failed reservation just means no pre-sizing; the read below still works.
-            presized = decompressed.try_reserve_exact(claimed).is_ok();
+    let claimed = zstd::zstd_safe::get_frame_content_size(stored)
+        .ok()
+        .flatten()
+        .filter(|n| *n <= (stored.len() as u64).saturating_mul(MAX_EXPANSION))
+        .and_then(|n| usize::try_from(n).ok());
+    // One page-aligned output: of the claimed size when there is one, else grown as needed.
+    let mut out = PageVec::with_capacity_hint(claimed.unwrap_or(0));
+    let zstd_error = |code| anyhow::anyhow!("zstd: {}", zstd::zstd_safe::get_error_name(code));
+    let mut decoder = DCtx::create();
+    let mut input = InBuffer::around(stored);
+    loop {
+        let (at, read) = (out.len(), input.pos);
+        let (hint, full) = {
+            // zstd writes straight behind what is already there: no buffer in between.
+            let mut output = OutBuffer::around_pos(&mut out, at);
+            let hint = decoder
+                .decompress_stream(&mut output, &mut input)
+                .map_err(zstd_error)?;
+            (hint, output.pos() == output.capacity())
+        };
+        if hint == 0 && input.pos == stored.len() {
+            return Ok(out.into_bytes()); // the last frame is complete
+        }
+        if out.len() == at && input.pos == read {
+            // Nothing happened: the output is full, or the input ends inside a frame.
+            if !full {
+                return Err(anyhow::anyhow!("zstd: incomplete frame"));
+            }
+            out.try_reserve(DCtx::out_size())?;
         }
     }
-    decoder.read_to_end(&mut decompressed)?;
-    // `Bytes::from(Vec)` keeps the whole capacity alive. libzstd rejects a frame whose decoded
-    // size differs from the header's claim, so after a successful decode a pre-sized buffer is
-    // exactly full; this guard only matters if that ever stops being true (a lying header whose
-    // frame still decodes). `shrink_to_fit` is a realloc copy, acceptable ONLY in that hostile
-    // case, to avoid retaining a reservation far larger than the data.
-    if presized && decompressed.capacity() > decompressed.len().saturating_mul(2) {
-        decompressed.shrink_to_fit();
-    }
-    Ok(Bytes::from(decompressed))
 }
 
 /// Fetch a shard and decode it, validating `expected_checksum` when there is one.

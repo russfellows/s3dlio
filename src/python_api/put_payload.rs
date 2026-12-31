@@ -1471,11 +1471,10 @@ fn snapshot_allocation_error(len: usize) -> PyErr {
 
 /// Copy `src` into a fresh buffer reserved fallibly (`reserve` is `src.len()`; a parameter so
 /// a test can force the failure).
-fn try_snapshot(src: &[u8], reserve: usize) -> Result<Bytes, std::collections::TryReserveError> {
-    let mut v = Vec::new();
-    v.try_reserve_exact(reserve)?;
-    v.extend_from_slice(src);
-    Ok(Bytes::from(v))
+fn try_snapshot(src: &[u8], reserve: usize) -> Result<Bytes, crate::memory::AlignedAllocError> {
+    let mut v = crate::memory::PageVec::with_capacity(reserve)?;
+    v.try_extend_from_slice(src)?;
+    Ok(v.into_bytes())
 }
 
 /// The payload of a put: the `Bytes` for the store and, when it is backed by a buffer export

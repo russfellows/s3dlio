@@ -4,7 +4,6 @@
 // SPDX-FileCopyrightText: 2025 Russ Fellows <russ.fellows@gmail.com>
 
 use anyhow::{bail, Result};
-use aws_sdk_s3::primitives::ByteStream;
 use futures::stream::FuturesUnordered;
 use futures::StreamExt;
 use glob::glob;
@@ -121,8 +120,8 @@ pub async fn upload_files<P: AsRef<Path>>(
                 debug!("starting upload of {:?} → {}", path, shown);
                 let uploaded = async {
                     let _permit = sem.acquire_owned().await?;
-                    let body = ByteStream::from_path(&path).await?;
-                    let bytes = body.collect().await?.into_bytes();
+                    // One page-aligned buffer, filled straight from the file.
+                    let bytes = crate::memory::read_file(path.clone()).await?;
                     match (&endpoint_store, &endpoint) {
                         (Some(store), Some(authority)) => {
                             let uri = format!("s3://{authority}/{bucket}/{key}");

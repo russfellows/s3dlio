@@ -9,6 +9,7 @@ use tracing::{debug, info, trace};
 
 use crate::checksum::Crc32c;
 use crate::data_loader::options::PageCacheMode;
+use crate::memory::PageVec;
 use crate::object_store::WriterOptions;
 use crate::page_cache::apply_page_cache_hint;
 use crate::range_engine_generic::{RangeEngine, RangeEngineConfig};
@@ -197,9 +198,9 @@ pub struct FileSystemWriter {
     finalized: bool,
     hasher: Crc32c,
     compression: CompressionConfig,
-    compressor: Option<zstd::Encoder<'static, Vec<u8>>>,
+    compressor: Option<zstd::Encoder<'static, PageVec>>,
     /// The closed zstd frame, kept until `finalize` writes it (see `finish_compression`).
-    sealed_frame: Option<Vec<u8>>,
+    sealed_frame: Option<PageVec>,
     /// The blocking write of an owned chunk that has been submitted and not yet seen to finish.
     ///
     /// It lives HERE, not in the `write_owned_bytes` future: a caller may drop that future, and
@@ -236,7 +237,7 @@ impl FileSystemWriter {
         let compressor = match compression {
             CompressionConfig::None => None,
             CompressionConfig::Zstd { level } => {
-                let mut encoder = zstd::Encoder::new(Vec::new(), level)?;
+                let mut encoder = zstd::Encoder::new(PageVec::new(), level)?;
                 encoder.include_checksum(false)?; // We handle checksums ourselves
                 Some(encoder)
             }
@@ -374,7 +375,7 @@ impl ObjectWriter for FileSystemWriter {
             self.finish_compression()?;
             let final_compressed = self.sealed_frame.take();
 
-            // The compressed tail is an owned Vec: moved into the blocking task, not copied.
+            // The compressed frame is an owned buffer: moved into the blocking task, not copied.
             tokio::task::spawn_blocking(move || -> std::io::Result<()> {
                 if let Some(out) = final_compressed {
                     write_all_std(&file, &out)?;
@@ -633,19 +634,14 @@ impl FileSystemObjectStore {
         // destination Vec (which becomes the returned `Bytes`). `tokio::fs::File::read*` reads
         // into tokio's own internal buffer (up to 2 MiB) and copies from there into the caller's
         // buffer, one extra copy of every byte.
-        let data = tokio::task::spawn_blocking(move || -> Result<Vec<u8>> {
-            use std::io::Read;
+        let data = tokio::task::spawn_blocking(move || -> Result<Bytes> {
             let mut file = std::fs::File::open(&path)?;
             let _ = apply_page_cache_hint(&file, cache_mode, file_size);
-            // Pre-allocate to avoid reallocation churn (v0.9.9+)
-            let mut data = Vec::with_capacity(capacity);
-            file.read_to_end(&mut data)?;
-            Ok(data)
+            Ok(crate::memory::read_to_page_vec(&mut file, capacity as u64)?.into_bytes())
         })
         .await??;
 
-        // Convert to Bytes (cheap, just wraps in Arc)
-        Ok(Bytes::from(data))
+        Ok(data)
     }
 }
 
@@ -808,17 +804,18 @@ impl ObjectStore for FileSystemObjectStore {
         // into the destination Vec (which becomes the returned `Bytes`). `tokio::fs::File::read*`
         // goes through tokio's internal buffer (up to 2 MiB) and copies from there, an extra copy
         // of every byte.
-        let buffer = tokio::task::spawn_blocking(move || -> Result<Vec<u8>> {
-            let file = std::fs::File::open(&path)?;
+        let data = tokio::task::spawn_blocking(move || -> Result<Bytes> {
+            use std::io::{Seek, SeekFrom};
+            let mut file = std::fs::File::open(&path)?;
             let _ = apply_page_cache_hint(&file, cache_mode, file_size);
-            let mut buffer = vec![0u8; read_len];
-            read_exact_at_std(&file, &mut buffer, offset)?;
-            Ok(buffer)
+            file.seek(SeekFrom::Start(offset))?;
+            let mut range = crate::memory::PageVec::with_capacity(read_len)?;
+            crate::memory::read_exact_into(&mut file, &mut range, read_len)?;
+            Ok(range.into_bytes())
         })
         .await??;
 
-        // Convert to Bytes (cheap, just wraps in Arc)
-        Ok(Bytes::from(buffer))
+        Ok(data)
     }
 
     async fn put(&self, uri: &str, data: Bytes) -> Result<()> {

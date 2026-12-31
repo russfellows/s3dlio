@@ -149,10 +149,11 @@ impl FileSystemBytesDataset {
 
     /// Read entire file contents - returns Bytes for zero-copy
     async fn read_file(&self, path: &Path) -> Result<Bytes, DatasetError> {
-        let data = tokio::fs::read(path).await.map_err(|e| {
-            DatasetError::from(format!("Failed to read file {}: {}", path.display(), e))
-        })?;
-        Ok(Bytes::from(data))
+        crate::memory::read_file(path.to_path_buf())
+            .await
+            .map_err(|e| {
+                DatasetError::from(format!("Failed to read file {}: {}", path.display(), e))
+            })
     }
 }
 

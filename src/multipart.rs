@@ -20,6 +20,7 @@
 // All Tokio async work stays on the runtime; Python thread is never parked
 // while slots are available.
 
+use crate::memory::{address_is_page_aligned, page_bytes_mut};
 use anyhow::{bail, Result};
 use aws_sdk_s3::primitives::{ByteStream, SdkBody};
 use aws_sdk_s3::types::{CompletedMultipartUpload, CompletedPart};
@@ -709,7 +710,7 @@ impl MultipartUploadSink {
             return Ok(Some(PartData::new(chunks)));
         }
         // Signed: one contiguous body is required. Gather copy of exactly `part_size` bytes.
-        let mut gathered = BytesMut::with_capacity(part_size);
+        let mut gathered = page_bytes_mut(part_size);
         for chunk in &chunks {
             gathered.extend_from_slice(chunk);
         }
@@ -730,7 +731,7 @@ impl MultipartUploadSink {
         if chunks.len() > 1 && !self.unsigned {
             // Signed: one contiguous body is required; the tail is shorter than a part.
             let total: usize = chunks.iter().map(Bytes::len).sum();
-            let mut gathered = BytesMut::with_capacity(total);
+            let mut gathered = page_bytes_mut(total);
             for chunk in &chunks {
                 gathered.extend_from_slice(chunk);
             }
@@ -744,7 +745,7 @@ impl MultipartUploadSink {
     /// open part buffer (one gather copy of bytes shorter than a part), so the borrowed bytes
     /// can be copied once, straight behind them, into the buffer that will be uploaded.
     fn gather_queue_into_open(&mut self) {
-        let mut open = BytesMut::with_capacity(self.cfg.part_size);
+        let mut open = page_bytes_mut(self.cfg.part_size);
         for chunk in self.pending.drain(..) {
             open.extend_from_slice(&chunk);
             note_copy!(self, chunk.len());
@@ -771,7 +772,7 @@ impl MultipartUploadSink {
         if self.pending_len == 0 && rest.len() >= part_size {
             // Whole part straight from the borrowed slice: one copy, into the upload buffer.
             let (head, tail) = rest.split_at(part_size);
-            let mut part = BytesMut::with_capacity(part_size);
+            let mut part = page_bytes_mut(part_size);
             part.extend_from_slice(head);
             note_copy!(self, part_size);
             *rest = tail;
@@ -780,10 +781,15 @@ impl MultipartUploadSink {
         }
         let need = part_size.saturating_sub(self.pending_len);
         let take = need.min(rest.len());
-        if self.open.is_empty() && self.open.capacity() < need {
-            self.open = BytesMut::with_capacity(need);
+        if self.open.is_empty()
+            && (self.open.capacity() < need || !address_is_page_aligned(self.open.as_ptr()))
+        {
+            self.open = page_bytes_mut(need);
         } else if self.open.capacity() - self.open.len() < take {
-            self.open.reserve(take);
+            // Grow into a new page-aligned buffer (`reserve` would not keep the alignment).
+            let mut grown = page_bytes_mut(self.open.len() + take);
+            grown.extend_from_slice(&self.open);
+            self.open = grown;
         }
         let (head, tail) = rest.split_at(take);
         self.open.extend_from_slice(head);

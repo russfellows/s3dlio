@@ -16,11 +16,12 @@
 //! partition size, buffer each partition and hand it up). Growth is still allowed when the server
 //! sends more than it announced (it must not lose data), it is just no longer the normal case.
 
+use crate::memory::{AlignedAllocError, PageVec};
 use bytes::Bytes;
 
 /// An in-memory accumulator for one object read.
 pub(crate) struct ReadBuffer {
-    data: Vec<u8>,
+    data: PageVec,
     reallocations: usize,
 }
 
@@ -29,11 +30,10 @@ impl ReadBuffer {
     /// (`Content-Length`, the object size, or the requested range). An announced length that
     /// cannot be allocated is not an error: the buffer starts empty and grows as data arrives.
     pub(crate) fn with_expected_len(expected_len: u64) -> Self {
-        let mut data = Vec::new();
-        if let Ok(len) = usize::try_from(expected_len) {
-            // Best effort: on failure (an absurd announced length) fall back to growth.
-            let _ = data.try_reserve_exact(len);
-        }
+        // Best effort: on failure (an absurd announced length) fall back to growth.
+        let data = usize::try_from(expected_len)
+            .map(PageVec::with_capacity_hint)
+            .unwrap_or_default();
         Self {
             data,
             reallocations: 0,
@@ -41,12 +41,13 @@ impl ReadBuffer {
     }
 
     /// Append one received chunk.
-    pub(crate) fn push(&mut self, chunk: &[u8]) {
+    pub(crate) fn push(&mut self, chunk: &[u8]) -> Result<(), AlignedAllocError> {
         let before = self.data.capacity();
-        self.data.extend_from_slice(chunk);
+        self.data.try_extend_from_slice(chunk)?;
         if self.data.capacity() != before {
             self.reallocations += 1;
         }
+        Ok(())
     }
 
     /// Bytes received so far.
@@ -75,31 +76,8 @@ impl ReadBuffer {
 
     /// The received bytes, without copying them again.
     pub(crate) fn into_bytes(self) -> Bytes {
-        Bytes::from(self.data)
+        self.data.into_bytes()
     }
-}
-
-/// A zero-filled `Vec<u8>` of exactly `len` bytes, or `None` when the allocation fails.
-///
-/// A destination buffer that the network (or an SDK) will fill in place, sized from a length the
-/// SERVER announced: an absurd announced length must be an error, never an allocator abort
-/// (`vec![0; n]` aborts). The memory comes from `alloc_zeroed`, so the operating system supplies
-/// zero pages lazily and no byte is written before the data arrives.
-#[cfg(feature = "backend-azure")]
-pub(crate) fn try_zeroed_vec(len: usize) -> Option<Vec<u8>> {
-    if len == 0 {
-        return Some(Vec::new());
-    }
-    let layout = std::alloc::Layout::array::<u8>(len).ok()?;
-    // SAFETY: `layout` has a non-zero size (len > 0). The pointer is checked for null below.
-    let ptr = unsafe { std::alloc::alloc_zeroed(layout) };
-    if ptr.is_null() {
-        return None;
-    }
-    // SAFETY: `ptr` was just allocated by the global allocator with the layout of exactly `len`
-    // `u8` (alignment 1), is initialised (zeroed) for all `len` bytes, and is owned by nobody
-    // else; capacity equals the allocation size, which is what `Vec<u8>` deallocates with.
-    Some(unsafe { Vec::from_raw_parts(ptr, len, len) })
 }
 
 #[cfg(test)]
@@ -114,7 +92,7 @@ mod tests {
         let mut sent = 0;
         while sent < total {
             let n = chunk.min(total - sent);
-            buffer.push(&piece[..n]);
+            buffer.push(&piece[..n]).unwrap();
             sent += n;
         }
     }

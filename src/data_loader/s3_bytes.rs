@@ -149,7 +149,7 @@ impl Dataset for S3BytesDataset {
                 let total = usize::try_from(size).map_err(|_| {
                     DatasetError::from(format!("object size {size} does not fit in memory"))
                 })?;
-                let mut master = BytesMut::zeroed(total);
+                let mut master = crate::memory::zeroed_master(total);
                 let mut segments: VecDeque<BytesMut> = VecDeque::with_capacity(n_parts);
                 for i in 0..n_parts {
                     let start = (i as u64) * part;

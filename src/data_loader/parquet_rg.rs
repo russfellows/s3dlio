@@ -406,7 +406,8 @@ impl ParquetRowGroupDataset {
             .map_err(|e| DatasetError::from(format!("parquet stream read: {}", e)))?;
 
         // Serialize to Arrow IPC stream (schema header + one RecordBatch message).
-        let mut buf: Vec<u8> = Vec::with_capacity(batch.get_array_memory_size() + 512);
+        let mut buf =
+            crate::memory::PageVec::with_capacity_hint(batch.get_array_memory_size() + 512);
         {
             let mut writer = StreamWriter::try_new(&mut buf, &batch.schema())
                 .map_err(|e| DatasetError::from(format!("ipc writer init: {}", e)))?;
@@ -418,7 +419,7 @@ impl ParquetRowGroupDataset {
                 .map_err(|e| DatasetError::from(format!("ipc finish: {}", e)))?;
         }
 
-        Ok(Bytes::from(buf))
+        Ok(buf.into_bytes())
     }
 }
 

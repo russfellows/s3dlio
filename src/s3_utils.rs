@@ -25,6 +25,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::data_loader::parallel_fetch::DropCancel;
 
+use crate::memory::{zeroed_master, PageVec};
 use bytes::{Bytes, BytesMut};
 #[cfg(feature = "profiling")]
 use tracing::instrument;
@@ -1152,22 +1153,20 @@ pub(crate) async fn receive_body_presized(
         if chunks.len() <= 1 {
             return Ok(chunks.pop().unwrap_or_default());
         }
-        let mut whole: Vec<u8> = Vec::new();
-        whole.try_reserve_exact(total).map_err(|e| {
+        let mut whole = PageVec::with_capacity(total).map_err(|e| {
             anyhow::anyhow!("cannot allocate {total} bytes for the response body: {e}")
         })?;
         for chunk in &chunks {
             // Gather copy: a body of unknown length arrived in several chunks and the caller
             // needs it contiguous; this is the one copy (see the function comment).
-            whole.extend_from_slice(chunk);
+            whole.try_extend_from_slice(chunk)?;
         }
-        return Ok(Bytes::from(whole));
+        return Ok(whole.into_bytes());
     };
 
     let expected = usize::try_from(expected)
         .map_err(|_| anyhow::anyhow!("response Content-Length {expected} exceeds usize"))?;
-    let mut buf: Vec<u8> = Vec::new();
-    buf.try_reserve_exact(expected).map_err(|e| {
+    let mut buf = PageVec::with_capacity(expected).map_err(|e| {
         anyhow::anyhow!("cannot allocate {expected} bytes for the response body: {e}")
     })?;
     while let Some(chunk) = body.next().await {
@@ -1176,7 +1175,7 @@ pub(crate) async fn receive_body_presized(
             bail!("response body longer than its Content-Length: got more than {expected} bytes");
         }
         // The one allowed copy: the network chunk into the final destination buffer.
-        buf.extend_from_slice(&chunk);
+        buf.try_extend_from_slice(&chunk)?;
     }
     if buf.len() != expected {
         bail!(
@@ -1184,7 +1183,7 @@ pub(crate) async fn receive_body_presized(
             buf.len()
         );
     }
-    Ok(Bytes::from(buf))
+    Ok(buf.into_bytes())
 }
 
 /// [`receive_body_presized`] for a `GetObject` response: sized from the response's own
@@ -1576,7 +1575,7 @@ async fn concurrent_range_get_impl(
     // `BytesMut` view into the shared allocation, leaving `master` holding
     // the remainder. Assemble later via `unsplit` in the same ascending
     // order to trigger the O(1) contiguous fast path.
-    let mut master = BytesMut::zeroed(total_bytes);
+    let mut master = zeroed_master(total_bytes);
     let mut segments: Vec<BytesMut> = Vec::with_capacity(ranges.len());
     for (range_start, range_end) in &ranges {
         let seg_len = (range_end - range_start) as usize;

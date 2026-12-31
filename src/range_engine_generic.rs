@@ -51,6 +51,7 @@
 // flag in an S3Config struct would mirror the Azure/GCS pattern.  This is
 // not urgent — both implementations are correct and performant.
 
+use crate::memory::zeroed_master;
 use anyhow::{bail, Result};
 use bytes::{Bytes, BytesMut};
 use futures::stream::{FuturesOrdered, StreamExt};
@@ -458,7 +459,7 @@ impl RangeEngine {
         let total = size
             .checked_add(probe)
             .ok_or_else(|| anyhow::anyhow!("object size {object_size} is too large"))?;
-        let master = BytesMut::zeroed(total);
+        let master = zeroed_master(total);
         let want_ptr = master.as_ptr() as usize;
         let (mut master, written) =
             tokio::time::timeout(self.config.range_timeout, fill_range(0, master))
@@ -634,7 +635,7 @@ impl RangeEngine {
         let total = size
             .checked_add(probe)
             .ok_or_else(|| anyhow::anyhow!("object size {object_size} is too large"))?;
-        let mut unassigned = BytesMut::zeroed(total);
+        let mut unassigned = zeroed_master(total);
         let master_ptr = unassigned.as_ptr() as usize;
 
         // The window for range `idx`: its length, plus the probe byte on the last range.
