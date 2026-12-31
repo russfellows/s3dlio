@@ -19,8 +19,8 @@ pub const RESERVE_MAX_BYTES: usize = 64 * 1024 * 1024;
 /// whichever is less.
 pub const RESERVE_LIMIT_BYTES: usize = 1024 * 1024 * 1024;
 pub const RESERVE_MEMORY_SHARE: usize = 32;
-/// Idle this long, memory is freed (at the next buffer operation); looked for this often.
-pub const RESERVE_IDLE_SECS: u64 = 10;
+/// Idle this long, memory is given back to the system; looked for this often.
+pub const RESERVE_IDLE_SECS: u64 = 5;
 pub const RESERVE_SWEEP_SECS: u64 = 1;
 /// Independent parts, so that threads seldom meet.
 pub const RESERVE_SHARDS: usize = 16;

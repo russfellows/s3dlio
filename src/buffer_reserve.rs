@@ -11,8 +11,8 @@
 //! allocation, and a caller keeps its buffers as long as it likes.
 //!
 //! * Sizes from [`MIN_BYTES`] to [`MAX_BYTES`], rounded up to a class at most a quarter larger.
-//! * At most [`limit_bytes`] kept idle. Memory idle for [`IDLE`] is freed at the next buffer
-//!   operation after that (there is no thread for it).
+//! * At most [`limit_bytes`] kept idle. Memory idle for [`IDLE`] is freed and handed back to the
+//!   system by a thread that runs only while something is idle.
 //! * Sharded and only ever `try_lock`ed, so a forked child that inherits a locked shard
 //!   allocates normally instead of blocking.
 //! * The content of a recycled buffer is the last owner's: [`AlignedBuf`] treats it as
@@ -77,7 +77,6 @@ impl Class {
             crate::memory::page_size()
         }
     }
-
 }
 
 struct Idle {
@@ -189,7 +188,7 @@ impl Reserve {
         };
         // Full: make room by freeing what has waited longest, of other sizes.
         while !claim() {
-            if !self.evict_oldest(class) {
+            if !self.evict_oldest(Some(class)) {
                 return false;
             }
         }
@@ -207,13 +206,13 @@ impl Reserve {
 
     /// Free the oldest idle allocation of a class other than `keep`, in the first free shard
     /// that has one.
-    fn evict_oldest(&self, keep: Class) -> bool {
+    fn evict_oldest(&self, keep: Option<Class>) -> bool {
         let victim = self.free_shards().find_map(|mut shard| {
             let (stack, _) = shard
                 .idle
                 .iter()
                 .enumerate()
-                .filter(|(i, _)| *i != keep.index as usize)
+                .filter(|(i, _)| keep.is_none_or(|k| *i != k.index as usize))
                 .filter_map(|(i, stack)| stack.first().map(|e| (i, e.since)))
                 .min_by_key(|&(_, since)| since)?;
             Some(shard.idle[stack].remove(0))
@@ -229,6 +228,15 @@ impl Reserve {
         }
     }
 
+    /// Free the oldest until no more than `limit` bytes are idle. `true` if any were freed.
+    fn trim_to(&self, limit: usize) -> bool {
+        let mut freed = false;
+        while self.idle_bytes() > limit && self.evict_oldest(None) {
+            freed = true;
+        }
+        freed
+    }
+
     /// Free what has been idle too long, at most once every [`SWEEP_EVERY`].
     fn sweep(&self, now: Instant) {
         {
@@ -240,8 +248,13 @@ impl Reserve {
             }
             *last = Some(now);
         }
+        self.free_expired(now);
+    }
+
+    /// Free everything that has been idle for [`IDLE`]; `true` if anything was.
+    fn free_expired(&self, now: Instant) -> bool {
         if self.idle_bytes.load(Ordering::Relaxed) == 0 {
-            return;
+            return false;
         }
         let mut old = Vec::new();
         for mut shard in self.free_shards() {
@@ -250,12 +263,14 @@ impl Reserve {
                 old.extend(stack.drain(..n));
             }
         }
+        let freed = !old.is_empty();
         // Freed with no shard locked.
         for entry in old {
             self.idle_bytes
                 .fetch_sub(entry.class.bytes, Ordering::Relaxed);
             entry.free();
         }
+        freed
     }
 
     pub(crate) fn idle_bytes(&self) -> usize {
@@ -269,13 +284,84 @@ impl Reserve {
 
 pub(crate) static RESERVE: Reserve = Reserve::new();
 
+/// `fork epoch + 1` of the process whose sweeper thread is running (0: none). A forked child
+/// inherits the value of its parent, which is not its own.
+static SWEEPER: AtomicU64 = AtomicU64::new(0);
+
+/// Called with every buffer made or dropped, whatever its size: while something is idle there is
+/// a thread to give it back. With nothing idle this is one load.
+pub(crate) fn tick() {
+    if RESERVE.idle_bytes.load(Ordering::Relaxed) == 0 {
+        return;
+    }
+    let me = crate::fork_guard::epoch() + 1;
+    let seen = SWEEPER.load(Ordering::Relaxed);
+    if seen != me {
+        start_sweeper(seen);
+    }
+}
+
+fn start_sweeper(seen: u64) {
+    // So that a child forked from here on knows the thread is not its own.
+    crate::fork_guard::register();
+    let me = crate::fork_guard::epoch() + 1;
+    if SWEEPER
+        .compare_exchange(seen, me, Ordering::Relaxed, Ordering::Relaxed)
+        .is_err()
+    {
+        return;
+    }
+    // Detached: it holds nothing that the end of the process has to wait for.
+    let started = std::thread::Builder::new()
+        .name("s3dlio-reserve".into())
+        .spawn(move || sweep_until_empty(me));
+    if started.is_err() {
+        SWEEPER.store(0, Ordering::Relaxed);
+    }
+}
+
+/// The sweeper: looks every [`SWEEP_EVERY`] and ends when nothing is idle.
+fn sweep_until_empty(me: u64) {
+    loop {
+        std::thread::sleep(SWEEP_EVERY);
+        let expired = RESERVE.free_expired(Instant::now());
+        let over = RESERVE.trim_to(limit_bytes());
+        if expired || over {
+            release_to_system();
+        }
+        if RESERVE.idle_bytes() == 0 {
+            SWEEPER.store(0, Ordering::Relaxed);
+            // Something given back between the two lines above gets its own look.
+            if RESERVE.idle_bytes() == 0
+                || SWEEPER
+                    .compare_exchange(0, me, Ordering::Relaxed, Ordering::Relaxed)
+                    .is_err()
+            {
+                return;
+            }
+        }
+    }
+}
+
+/// Freed memory may stay with the allocator, in its arenas: ask it to give the pages back.
+fn release_to_system() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    // SAFETY: no preconditions; it takes the allocator's own locks.
+    unsafe {
+        libc::malloc_trim(0);
+    }
+}
+
 /// The bound, once known (`usize::MAX`: not yet).
 static LIMIT: AtomicUsize = AtomicUsize::new(usize::MAX);
 
-/// Set the bound, in place of the environment's; 0 turns the reserve off. What is already idle
-/// stays until it expires or is taken.
+/// Set the bound, in place of the environment's; 0 turns the reserve off. Idle memory beyond the
+/// new bound is freed now.
 pub(crate) fn set_limit_bytes(bytes: usize) {
     LIMIT.store(bytes.min(usize::MAX - 1), Ordering::Relaxed);
+    if RESERVE.trim_to(bytes) {
+        release_to_system();
+    }
 }
 
 /// The most that is kept idle: `S3DLIO_BUFFER_RESERVE_MB` if set (0 turns the reserve off), else
@@ -309,6 +395,40 @@ fn parse_limit(set: Option<&str>, memory: usize) -> usize {
     }
 }
 
+/// The smallest memory limit set on the process's control group or on any group above it.
+/// `proc_cgroup` is the text of `/proc/self/cgroup`, `mount` where the groups are mounted. A group
+/// that cannot be read (in a container the path may name the host's) is passed over.
+fn cgroup_limit(proc_cgroup: &str, mount: &std::path::Path) -> Option<usize> {
+    proc_cgroup
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.splitn(3, ':');
+            let (id, controllers, group) = (fields.next()?, fields.next()?, fields.next()?);
+            let (top, files): (_, &[&str]) = if id == "0" && controllers.is_empty() {
+                (mount.to_path_buf(), &["memory.max", "memory.high"])
+            } else if controllers.split(',').any(|c| c == "memory") {
+                (mount.join("memory"), &["memory.limit_in_bytes"])
+            } else {
+                return None;
+            };
+            let mut dir = top.join(group.trim_start_matches('/'));
+            let mut least: Option<usize> = None;
+            loop {
+                for limit in files.iter().filter_map(|f| read_limit(&dir.join(f))) {
+                    least = Some(least.map_or(limit, |l| l.min(limit)));
+                }
+                if dir == top || !dir.pop() {
+                    return least;
+                }
+            }
+        })
+        .min()
+}
+
+fn read_limit(path: &std::path::Path) -> Option<usize> {
+    std::fs::read_to_string(path).ok()?.trim().parse().ok()
+}
+
 /// The memory of the machine, or of the control group if that is less; 0 if unknown.
 fn memory_bytes() -> usize {
     #[cfg(unix)]
@@ -321,19 +441,10 @@ fn memory_bytes() -> usize {
     };
     #[cfg(not(unix))]
     let machine = 0;
-    [
-        "/sys/fs/cgroup/memory.max",
-        "/sys/fs/cgroup/memory/memory.limit_in_bytes",
-    ]
-    .iter()
-    .filter_map(|path| {
-        std::fs::read_to_string(path)
-            .ok()?
-            .trim()
-            .parse::<usize>()
-            .ok()
-    })
-    .fold(machine, usize::min)
+    let group = std::fs::read_to_string("/proc/self/cgroup")
+        .ok()
+        .and_then(|own| cgroup_limit(&own, std::path::Path::new("/sys/fs/cgroup")));
+    group.map_or(machine, |limit| limit.min(machine))
 }
 
 /// A new allocation of `class`, huge pages asked for the `len` bytes that will be used.
@@ -382,6 +493,49 @@ mod tests {
                 .free()
             })
             .is_some()
+    }
+
+    /// A control group tree of files, and what `/proc/self/cgroup` says of the process.
+    fn limit_in(files: &[(&str, &str)], proc_cgroup: &str) -> Option<usize> {
+        let mount = tempfile::tempdir().unwrap();
+        for (file, content) in files {
+            let path = mount.path().join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, format!("{content}\n")).unwrap();
+        }
+        cgroup_limit(proc_cgroup, mount.path())
+    }
+
+    #[test]
+    fn the_smallest_limit_from_the_process_s_group_up_counts() {
+        let v2 = "0::/user.slice/a.scope\n";
+        let files = [
+            ("memory.max", "max"),
+            ("user.slice/memory.max", "8000"),
+            ("user.slice/a.scope/memory.max", "2000"),
+        ];
+        assert_eq!(limit_in(&files, v2), Some(2000), "its own group");
+        let files = [
+            ("user.slice/memory.max", "3000"),
+            ("user.slice/a.scope/memory.max", "max"),
+        ];
+        assert_eq!(limit_in(&files, v2), Some(3000), "a group above");
+        let files = [
+            ("user.slice/a.scope/memory.max", "9000"),
+            ("user.slice/a.scope/memory.high", "1000"),
+        ];
+        assert_eq!(limit_in(&files, v2), Some(1000), "memory.high");
+        let v1 = "5:cpu:/other\n9:memory:/docker/x\n";
+        let files = [
+            ("memory/memory.limit_in_bytes", "7000"),
+            ("memory/docker/x/memory.limit_in_bytes", "4000"),
+        ];
+        assert_eq!(limit_in(&files, v1), Some(4000), "v1");
+        // A container that sees its group as the root of the tree.
+        let files = [("memory/memory.limit_in_bytes", "5000")];
+        assert_eq!(limit_in(&files, v1), Some(5000), "v1, seen from inside");
+        assert_eq!(limit_in(&[("memory.max", "6000")], "0::/\n"), Some(6000));
+        assert_eq!(limit_in(&[], v2), None);
     }
 
     #[test]

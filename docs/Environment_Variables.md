@@ -225,17 +225,23 @@ S3DLIO_H2C=1 S3DLIO_H2_ADAPTIVE_WINDOW=0 \
 ### Recycled buffers (the buffer reserve)
 
 A new buffer of several MiB costs a page fault for every page of it, more than reading into it. So buffers of 256 KiB
-to 64 MiB (read results, generated data) are kept when dropped and given to the next buffer of a near size (at most a
-quarter larger). It is per process and never blocks: an empty or busy reserve means an ordinary allocation, so results
-you keep are yours for as long as you like. A small slice kept of a large result still keeps all of that buffer alive.
-A recycled buffer's old content is never readable. Memory in use is what you hold; memory kept idle is at most the
-bound below, and what has been idle for 10 s is freed at the next buffer operation (a process that does nothing more
-keeps it). The `direct://` bounce pool and `BufferPool` have buffers of their own and do not use the reserve. Rust:
-`memory::buffer_reserve_stats()`.
+to 64 MiB are kept when dropped and given to the next buffer of a near size (at most a quarter larger): whole-object
+and range reads that go into one buffer, and generated data. Reads assembled from ranges (the range engine, the
+concurrent ranged S3 download, ranged Azure reads), the `direct://` bounce pool and `BufferPool` do not use it. It never
+blocks: an empty or busy reserve means an ordinary allocation, so results you keep are yours for as long as you like. A
+small slice kept of a large result still keeps all of that buffer alive. A recycled buffer's old content is never
+readable.
+
+**What it can hold.** Memory in use is what you hold. Memory kept idle is at most the bound below **in each process**:
+64 worker processes can keep 64 times it. What has been idle for 5 s is freed and handed back to the system, also when
+the process makes no further call (a thread named `s3dlio-reserve` does it and ends when nothing is idle; in a forked
+child the next buffer made or dropped starts its own). Where many processes run on one machine, lower the bound so that
+their number times it is what you can spare. Rust: `memory::buffer_reserve_stats()`, and
+`memory::set_buffer_reserve_limit()`, which frees the excess at once.
 
 | Variable | Default | Description |
 |---|---|---|
-| `S3DLIO_BUFFER_RESERVE_MB` | the smaller of `1024` and 1/32 of the machine's (or control group's) memory | MiB of dropped buffers kept for reuse. `0` turns recycling (and the huge-page request of the reserve) off. Read once, at first use. |
+| `S3DLIO_BUFFER_RESERVE_MB` | the smaller of `1024` and 1/32 of the memory: the machine's, or the smallest limit of the process's control group and those above it (`memory.max`, `memory.high`; v1 `memory.limit_in_bytes`) | MiB of dropped buffers kept for reuse, per process. `0` turns recycling (and the huge-page request of the reserve) off. Read once, at first use. |
 
 ### Direct I/O (`direct://`) shared bounce-buffer pool
 

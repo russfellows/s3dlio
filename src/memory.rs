@@ -99,7 +99,9 @@ pub(crate) unsafe fn aligned_free(ptr: NonNull<u8>, bytes: usize, align: usize) 
 /// Alignments `malloc` gives by itself need nothing.
 fn raw_layout(bytes: usize, align: usize) -> Option<(Layout, bool)> {
     if align <= 2 * size_of::<usize>() {
-        return Layout::from_size_align(bytes, align).ok().map(|l| (l, false));
+        return Layout::from_size_align(bytes, align)
+            .ok()
+            .map(|l| (l, false));
     }
     let size = bytes.checked_add(align)?;
     Layout::from_size_align(size, align_of::<usize>())
@@ -161,6 +163,7 @@ impl AlignedBuf {
         let err = AlignedAllocError { len, align };
         // Refuses a bad alignment or size, whatever serves the request.
         Layout::from_size_align(len, align).map_err(|_| err)?;
+        buffer_reserve::tick();
         match Class::of(len).filter(|c| align <= c.align() && c.bytes <= limit_bytes()) {
             Some(class) => {
                 let ptr = RESERVE
@@ -306,9 +309,11 @@ impl Drop for AlignedBuf {
     fn drop(&mut self) {
         if let Some(class) = self.class {
             if RESERVE.give(class, self.ptr, limit_bytes(), Instant::now()) {
+                buffer_reserve::tick();
                 return;
             }
         }
+        buffer_reserve::tick();
         if self.layout.size() != 0 {
             // SAFETY: allocated with this size and alignment, and dropped once.
             unsafe { aligned_free(self.ptr, self.layout.size(), self.layout.align()) };
@@ -641,11 +646,12 @@ pub(crate) fn address_is_page_aligned(ptr: *const u8) -> bool {
     (ptr as usize).is_multiple_of(page_size())
 }
 
-/// A warning the caller must see: to `tracing` where something takes WARN, else one line on
-/// stderr (a program, a Python one above all, that set up no logging would hear nothing). Written
-/// with a raw `write(2)`, as the fork warning is: no lock that a fork could have left held.
+/// A warning the caller must see: to `tracing` if logging was set up (which then decides, by the
+/// level chosen, whether to show it), else one line on stderr (a program, a Python one above all,
+/// that set up no logging would hear nothing). Written with a raw `write(2)`, as the fork warning
+/// is: no lock that a fork could have left held.
 fn warn_visibly(message: &str) {
-    if tracing::enabled!(tracing::Level::WARN) {
+    if tracing::dispatcher::has_been_set() {
         tracing::warn!("{message}");
         return;
     }

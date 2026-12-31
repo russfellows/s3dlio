@@ -121,3 +121,23 @@ for name, threshold in [('small', 1 << 30), ('large', 1)]:
             [sys.executable, "-c", program], env=env, capture_output=True, text=True
         )
         assert done.returncode == 0, done.stderr
+
+
+def test_a_chosen_log_level_without_warnings_is_respected(tmp_path):
+    """init_logging('error') asked for no warnings, so none is written to stderr either."""
+    path = os.environ.get("S3DLIO_TEST_DIR", str(tmp_path))
+    with tempfile.TemporaryDirectory(dir=path) as scratch:
+        program = (
+            "import s3dlio\n"
+            "s3dlio.init_logging('error')\n"
+            "view = memoryview(s3dlio.aligned_buffer(100001)).cast('B')[1:]\n"
+            f"s3dlio.put_bytes('direct://{scratch}/a', view)\n"
+        )
+        env = dict(os.environ)
+        env.pop("S3DLIO_DIRECT_IO_UNALIGNED", None)
+        env.pop("RUST_LOG", None)
+        done = subprocess.run(
+            [sys.executable, "-c", program], env=env, capture_output=True, text=True
+        )
+        assert done.returncode == 0, done.stderr
+        assert "does not start on a page" not in done.stdout + done.stderr
