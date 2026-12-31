@@ -117,7 +117,10 @@ async fn no_path_allocates_the_object() {
         );
     }
 
-    // Control: the allocating GET allocates the whole object, and the counter sees it.
+    // Control: the allocating GET allocates the whole object, and the counter sees it. The
+    // results are kept: a dropped one's buffer would be recycled for the next, which then would
+    // allocate nothing.
+    let mut kept = Vec::new();
     for (store, uri) in [
         (&file_store as &dyn ObjectStore, &file_uri),
         (&direct_store as &dyn ObjectStore, &direct_uri),
@@ -126,6 +129,7 @@ async fn no_path_allocates_the_object() {
         let got = store.get(uri).await.unwrap();
         let m = ALLOC.disarm();
         assert_eq!(got.len(), OBJECT);
+        kept.push(got);
         assert!(
             m.big_allocs >= 1,
             "{uri}: the control `get` allocated nothing big; the counter cannot see a copy"
