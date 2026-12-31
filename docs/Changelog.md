@@ -13,7 +13,7 @@ whole-file reads, generated data. Nothing waits for one, and holding results for
 else. At most 1 GiB, or 1/32 of the memory if that is less, is kept idle, and memory idle for 10 s is freed at the
 next buffer operation. `S3DLIO_BUFFER_RESERVE_MB` sets the bound; 0 turns recycling off. Buffers of 2 MiB and more ask
 for huge pages. A process therefore holds up to that much more memory than before. New in Rust:
-`memory::buffer_reserve_stats()`.
+`memory::buffer_reserve_stats()` and `memory::set_buffer_reserve_limit()`.
 
 ### Added — a `direct://` transfer says whether unaligned memory cost a copy
 

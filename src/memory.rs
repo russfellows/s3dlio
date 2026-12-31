@@ -24,6 +24,12 @@ pub struct BufferReserveStats {
     pub reused: u64,
 }
 
+/// Set how many bytes of dropped buffers may be kept for reuse, from now on, in place of
+/// `S3DLIO_BUFFER_RESERVE_MB`; 0 turns recycling off.
+pub fn set_buffer_reserve_limit(bytes: usize) {
+    buffer_reserve::set_limit_bytes(bytes);
+}
+
 /// The state of the buffer reserve.
 pub fn buffer_reserve_stats() -> BufferReserveStats {
     BufferReserveStats {

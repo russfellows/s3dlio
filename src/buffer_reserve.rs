@@ -273,11 +273,19 @@ impl Reserve {
 
 pub(crate) static RESERVE: Reserve = Reserve::new();
 
+/// The bound, once known (`usize::MAX`: not yet).
+static LIMIT: AtomicUsize = AtomicUsize::new(usize::MAX);
+
+/// Set the bound, in place of the environment's; 0 turns the reserve off. What is already idle
+/// stays until it expires or is taken.
+pub(crate) fn set_limit_bytes(bytes: usize) {
+    LIMIT.store(bytes.min(usize::MAX - 1), Ordering::Relaxed);
+}
+
 /// The most that is kept idle: `S3DLIO_BUFFER_RESERVE_MB` if set (0 turns the reserve off), else
 /// [`RESERVE_LIMIT_BYTES`] or 1/[`RESERVE_MEMORY_SHARE`] of the memory, whichever is less.
 pub(crate) fn limit_bytes() -> usize {
     // Computed on first use; computing it twice gives the same. No lock: see the fork note.
-    static LIMIT: AtomicUsize = AtomicUsize::new(usize::MAX);
     let known = LIMIT.load(Ordering::Relaxed);
     if known != usize::MAX {
         return known;
