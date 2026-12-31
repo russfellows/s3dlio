@@ -3,14 +3,14 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 // SPDX-FileCopyrightText: 2025 Russ Fellows <russ.fellows@gmail.com>
 //
-// A freed page-aligned buffer's memory serves the next one, as a `Vec`'s does, without the
-// recycling of the buffer reserve. Asked for through memalign, glibc mapped, faulted in and
-// unmapped every large buffer anew. One test in a process of its own: it counts the process's
-// page faults.
+// Up to the size the buffer reserve starts at, a freed page-aligned buffer's memory serves the
+// next one, as a `Vec`'s does: nothing is mapped and faulted in anew. Asked for through memalign,
+// glibc did that for every large buffer. One test in a process of its own: it counts the
+// process's page faults.
 
 #![cfg(all(target_os = "linux", target_env = "gnu"))]
 
-use s3dlio::memory::{page_size, set_buffer_reserve_limit, AlignedBuf};
+use s3dlio::memory::{buffer_reserve_stats, page_size, AlignedBuf};
 
 const ROUNDS: usize = 200;
 
@@ -29,8 +29,9 @@ fn write_every_page(buffer: &mut AlignedBuf) {
 
 #[test]
 fn freed_aligned_buffers_are_used_again_without_new_page_faults() {
-    set_buffer_reserve_limit(0);
-    for len in [256 << 10, 1 << 20, 4 << 20] {
+    // The largest size left to the allocator: three pages under its threshold.
+    let border = (32 << 20) - 3 * page_size();
+    for len in [256 << 10, 1 << 20, 4 << 20, border] {
         for zeroed in [false, true] {
             let make = || {
                 if zeroed {
@@ -58,4 +59,27 @@ fn freed_aligned_buffers_are_used_again_without_new_page_faults() {
             );
         }
     }
+    // Sizes mixed, up to the border.
+    let sizes = [64 << 10, 1 << 20, 8 << 20, border];
+    let mixed = |rounds: usize| {
+        for i in 0..rounds {
+            write_every_page(
+                &mut AlignedBuf::new(sizes[i * 7 % sizes.len()], page_size()).unwrap(),
+            );
+        }
+    };
+    mixed(16);
+    let before = minor_faults();
+    mixed(ROUNDS);
+    let faults = minor_faults() - before;
+    let pages = (ROUNDS / sizes.len() * sizes.iter().sum::<usize>() / page_size()) as u64;
+    assert!(
+        faults < pages / 20,
+        "{faults} faults for {pages} pages, sizes mixed"
+    );
+    assert_eq!(
+        buffer_reserve_stats().reused,
+        0,
+        "none of these is the reserve's"
+    );
 }

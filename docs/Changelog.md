@@ -5,17 +5,18 @@
 **Read this before you update.** `direct://` no longer falls back to buffered I/O. The same seed gives other data than before. `put()` makes data
 for every object, so it needs memory for `max_in_flight` objects. A few public Rust constants of the old data generators are gone.
 
-### Changed — large buffers are recycled
+### Changed — buffers above 32 MiB are recycled
 
-Reading several MiB into freshly allocated memory spends more time on page faults than on the read. Buffers of 256 KiB
-to 64 MiB are now kept when dropped and given to the next buffer of a near size: whole-object and range reads that go
-into one buffer, and generated data. Reads that are assembled from ranges (the range engine, the concurrent ranged S3
-download, ranged Azure reads) still take fresh memory. Nothing waits for a buffer, and holding results for as long as
-you like costs nobody else. Each process keeps at most 1 GiB idle, or 1/32 of its memory (the machine's, or the
-tightest control-group limit on it) if that is less. What has been idle for 5 s is freed and handed back to the system,
-also by a process that has gone quiet (a thread does it, and ends when nothing is idle). `S3DLIO_BUFFER_RESERVE_MB`
-sets the bound; 0 turns recycling off. Buffers of 2 MiB and more ask for huge pages. New in Rust:
-`memory::buffer_reserve_stats()` and `memory::set_buffer_reserve_limit()` (lowering it frees the excess at once).
+A buffer of more than 32 MiB (less three pages) is mapped by the system allocator and faulted in page by page every time
+one is made. Such buffers, up to 64 MiB, are now kept when dropped and given to the next one of a near size: whole-object
+and range reads that go into one buffer, and generated data. Reads that are assembled from ranges (the range engine, the
+concurrent ranged S3 download, ranged Azure reads) still take fresh memory, and smaller and larger buffers are left to
+the allocator. Nothing waits for a buffer, and holding results for as long as you like costs nobody else. Each process
+keeps at most 1 GiB idle, or 1/32 of its memory (the machine's, or the tightest control-group limit on it) if that is
+less. What has been idle for 5 s is freed and handed back to the system, also by a process that has gone quiet (a thread
+does it, and ends when nothing is idle). `S3DLIO_BUFFER_RESERVE_MB` sets the bound; 0 turns recycling off. New in Rust:
+`memory::buffer_reserve_stats()` and `memory::set_buffer_reserve_limit()` (lowering it frees the excess at once). This
+relies on how glibc behaves; with another allocator everything is as correct, and speed depends on that allocator.
 
 ### Added — a `direct://` transfer says whether unaligned memory cost a copy
 

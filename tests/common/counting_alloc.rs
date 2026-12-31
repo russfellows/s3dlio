@@ -55,9 +55,6 @@ impl CountingAlloc {
 
     /// Start a window; allocations of at least `big_threshold` bytes are counted separately.
     pub fn arm(&self, big_threshold: usize) {
-        // A recycled buffer is not allocated, so it would not be counted: these tests prove
-        // things about allocations, with recycling off.
-        s3dlio::memory::set_buffer_reserve_limit(0);
         self.total.store(0, Ordering::SeqCst);
         self.live.store(0, Ordering::SeqCst);
         self.peak.store(0, Ordering::SeqCst);

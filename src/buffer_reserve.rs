@@ -6,11 +6,13 @@
 //! The process-wide reserve of page-aligned allocations behind [`AlignedBuf`].
 //!
 //! A large new buffer costs a page fault for every page of it, which for a read of some MiB is
-//! more than the read. So a dropped buffer's memory is kept here and given to the next one of a
-//! near size. Nothing is ever waited for: an empty reserve, or a busy one, means an ordinary
-//! allocation, and a caller keeps its buffers as long as it likes.
+//! more than the read. Up to [`ALLOCATOR_REUSE_MAX_BYTES`] the system allocator reuses freed
+//! memory itself (and better: the block comes back to the thread and caches that had it), so only
+//! what is larger is kept here and given to the next one of a near size. Nothing is ever waited
+//! for: an empty reserve, or a busy one, means an ordinary allocation, and a caller keeps its
+//! buffers as long as it likes.
 //!
-//! * Sizes from [`MIN_BYTES`] to [`MAX_BYTES`], rounded up to a class at most a quarter larger.
+//! * Sizes from [`smallest`] to [`MAX_BYTES`], rounded up to a class at most a quarter larger.
 //! * At most [`limit_bytes`] kept idle. Memory idle for [`IDLE`] is freed and handed back to the
 //!   system by a thread that runs only while something is idle.
 //! * Sharded and only ever `try_lock`ed, so a forked child that inherits a locked shard
@@ -21,8 +23,9 @@
 //! [`AlignedBuf`]: crate::memory::AlignedBuf
 
 use crate::constants::{
-    ENV_BUFFER_RESERVE_MB, HUGE_PAGE_BYTES, RESERVE_IDLE_SECS, RESERVE_LIMIT_BYTES,
-    RESERVE_MAX_BYTES, RESERVE_MEMORY_SHARE, RESERVE_MIN_BYTES, RESERVE_SHARDS, RESERVE_SWEEP_SECS,
+    ALLOCATOR_REUSE_MAX_BYTES, ENV_BUFFER_RESERVE_MB, HUGE_PAGE_BYTES, RESERVE_BORDER_PAGES,
+    RESERVE_CLASS_STEP_BYTES, RESERVE_FIRST_CLASS_BYTES, RESERVE_IDLE_SECS, RESERVE_LIMIT_BYTES,
+    RESERVE_MAX_BYTES, RESERVE_MEMORY_SHARE, RESERVE_SHARDS, RESERVE_SWEEP_SECS,
 };
 use crate::memory::{aligned_alloc, aligned_free};
 use std::cell::Cell;
@@ -31,17 +34,18 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard, TryLockError};
 use std::time::{Duration, Instant};
 
-pub(crate) const MIN_BYTES: usize = RESERVE_MIN_BYTES;
 pub(crate) const MAX_BYTES: usize = RESERVE_MAX_BYTES;
 const IDLE: Duration = Duration::from_secs(RESERVE_IDLE_SECS);
 const SWEEP_EVERY: Duration = Duration::from_secs(RESERVE_SWEEP_SECS);
 
-/// Classes per doubling of the size: the next class is at most `1/STEPS` larger.
-const STEPS: usize = 4;
-/// Exponent of the power of two below [`MIN_BYTES`].
-const FIRST_OCTAVE: u32 = MIN_BYTES.trailing_zeros() - 1;
-const CLASSES: usize =
-    (MAX_BYTES.trailing_zeros() - MIN_BYTES.trailing_zeros()) as usize * STEPS + 1;
+/// The index of the first class, in steps.
+const FIRST_STEP: usize = RESERVE_FIRST_CLASS_BYTES / RESERVE_CLASS_STEP_BYTES;
+const CLASSES: usize = MAX_BYTES / RESERVE_CLASS_STEP_BYTES - FIRST_STEP + 1;
+
+/// The smallest buffer the reserve serves: the first that the allocator may not reuse.
+pub(crate) fn smallest() -> usize {
+    ALLOCATOR_REUSE_MAX_BYTES - RESERVE_BORDER_PAGES * crate::memory::page_size() + 1
+}
 
 /// A size class.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -53,29 +57,19 @@ pub(crate) struct Class {
 impl Class {
     /// The class that serves a buffer of `len` bytes, if the reserve serves that size.
     pub(crate) fn of(len: usize) -> Option<Self> {
-        if !(MIN_BYTES..=MAX_BYTES).contains(&len) {
+        if len > MAX_BYTES || len < smallest() {
             return None;
         }
-        // `len` is in `(base, 2 * base]`.
-        let octave = (len - 1).ilog2();
-        let base = 1usize << octave;
-        let step = base / STEPS;
-        let n = (len - base).div_ceil(step);
-        let index = (octave - FIRST_OCTAVE) as usize * STEPS + n - STEPS;
+        let steps = len.div_ceil(RESERVE_CLASS_STEP_BYTES).max(FIRST_STEP);
         Some(Self {
-            index: index as u8,
-            bytes: base + n * step,
+            index: (steps - FIRST_STEP) as u8,
+            bytes: steps * RESERVE_CLASS_STEP_BYTES,
         })
     }
 
-    /// What every allocation of this class is aligned to: a huge page where one fits, else a
-    /// page.
+    /// What every allocation of this class is aligned to: all are large enough for huge pages.
     pub(crate) fn align(self) -> usize {
-        if self.bytes >= HUGE_PAGE_BYTES {
-            HUGE_PAGE_BYTES
-        } else {
-            crate::memory::page_size()
-        }
+        HUGE_PAGE_BYTES
     }
 }
 
@@ -450,9 +444,7 @@ fn memory_bytes() -> usize {
 /// A new allocation of `class`, huge pages asked for the `len` bytes that will be used.
 pub(crate) fn allocate(class: Class, len: usize) -> Option<NonNull<u8>> {
     let ptr = aligned_alloc(class.bytes, class.align(), false)?;
-    if class.align() == HUGE_PAGE_BYTES {
-        crate::memory::advise_huge_pages(ptr.as_ptr(), len);
-    }
+    crate::memory::advise_huge_pages(ptr.as_ptr(), len);
     Some(ptr)
 }
 
@@ -540,16 +532,13 @@ mod tests {
 
     #[test]
     fn a_class_is_never_more_than_a_quarter_larger() {
-        assert_eq!(Class::of(MIN_BYTES - 1), None);
+        assert_eq!(Class::of(smallest() - 1), None);
         assert_eq!(Class::of(MAX_BYTES + 1), None);
         let mut last = None;
-        let mut len = MIN_BYTES;
+        let mut len = smallest();
         while len <= MAX_BYTES {
             let c = class(len);
-            assert!(
-                c.bytes >= len && c.bytes - len <= len / STEPS,
-                "{len} {c:?}"
-            );
+            assert!(c.bytes >= len && c.bytes - len <= len / 4, "{len} {c:?}");
             assert_eq!(class(c.bytes), c, "a class serves its own size");
             assert!((c.index as usize) < CLASSES);
             if let Some(last) = last {
@@ -559,7 +548,7 @@ mod tests {
             len += 4096;
         }
         assert_eq!(class(MAX_BYTES).index as usize, CLASSES - 1);
-        assert_eq!(class(MIN_BYTES).bytes, MIN_BYTES);
+        assert_eq!(class(smallest()).bytes, RESERVE_FIRST_CLASS_BYTES);
     }
 
     #[test]
@@ -567,28 +556,28 @@ mod tests {
         let r = Reserve::new();
         let now = Instant::now();
         for _ in 0..4 {
-            give(&r, MIB, 3 * MIB, now);
+            give(&r, 32 * MIB, 48 * MIB, now);
         }
-        assert_eq!(r.idle_bytes(), 3 * MIB);
-        assert!(!give(&r, 4 * MIB, 3 * MIB, now), "larger than the limit");
-        assert!(give(&r, 2 * MIB, 3 * MIB, now));
-        assert_eq!(r.idle_bytes(), 3 * MIB);
-        assert!(take(&r, 2 * MIB, now) && take(&r, MIB, now));
-        assert!(!take(&r, MIB, now));
+        assert_eq!(r.idle_bytes(), 32 * MIB);
+        assert!(!give(&r, 64 * MIB, 48 * MIB, now), "larger than the limit");
+        assert!(give(&r, 40 * MIB, 48 * MIB, now));
+        assert_eq!(r.idle_bytes(), 40 * MIB);
+        assert!(!take(&r, 32 * MIB, now));
+        assert!(take(&r, 40 * MIB, now));
         assert_eq!(r.idle_bytes(), 0);
-        assert!(!give(&r, MIB, 0, now), "0 is off");
+        assert!(!give(&r, 32 * MIB, 0, now), "0 is off");
     }
 
     #[test]
     fn what_is_idle_too_long_goes_back_to_the_system() {
         let r = Reserve::new();
         let now = Instant::now();
-        give(&r, MIB, 8 * MIB, now);
-        give(&r, 2 * MIB, 8 * MIB, now + IDLE - SWEEP_EVERY);
-        assert_eq!(r.idle_bytes(), 3 * MIB);
-        assert!(!take(&r, MIB, now + IDLE));
-        assert_eq!(r.idle_bytes(), 2 * MIB, "only the old one");
-        assert!(take(&r, 2 * MIB, now + IDLE));
+        give(&r, 32 * MIB, 128 * MIB, now);
+        give(&r, 40 * MIB, 128 * MIB, now + IDLE - SWEEP_EVERY);
+        assert_eq!(r.idle_bytes(), 72 * MIB);
+        assert!(!take(&r, 32 * MIB, now + IDLE));
+        assert_eq!(r.idle_bytes(), 40 * MIB, "only the old one");
+        assert!(take(&r, 40 * MIB, now + IDLE));
     }
 
     #[test]
@@ -608,16 +597,16 @@ mod tests {
     fn a_forked_child_does_not_block_on_a_locked_shard() {
         static R: Reserve = Reserve::new();
         let now = Instant::now();
-        give(&R, MIB, 8 * MIB, now);
+        give(&R, 40 * MIB, 80 * MIB, now);
         let held: Vec<_> = R.shards.iter().map(|s| s.lock().unwrap()).collect();
         let sweeping = R.last_sweep.lock().unwrap();
         // SAFETY: the child only takes and gives (try_lock and malloc) and leaves by `_exit`.
         let child = unsafe { libc::fork() };
         assert!(child >= 0);
         if child == 0 {
-            let c = class(MIB);
+            let c = class(40 * MIB);
             let none = R.take(c, now).is_none();
-            let kept = allocate(c, MIB).is_some_and(|p| R.give(c, p, 8 * MIB, now));
+            let kept = allocate(c, 40 * MIB).is_some_and(|p| R.give(c, p, 80 * MIB, now));
             // SAFETY: nothing to unwind in the child.
             unsafe { libc::_exit(if none && !kept { 0 } else { 1 }) };
         }

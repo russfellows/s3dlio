@@ -224,13 +224,15 @@ S3DLIO_H2C=1 S3DLIO_H2_ADAPTIVE_WINDOW=0 \
 
 ### Recycled buffers (the buffer reserve)
 
-A new buffer of several MiB costs a page fault for every page of it, more than reading into it. So buffers of 256 KiB
-to 64 MiB are kept when dropped and given to the next buffer of a near size (at most a quarter larger): whole-object
-and range reads that go into one buffer, and generated data. Reads assembled from ranges (the range engine, the
-concurrent ranged S3 download, ranged Azure reads), the `direct://` bounce pool and `BufferPool` do not use it. It never
-blocks: an empty or busy reserve means an ordinary allocation, so results you keep are yours for as long as you like. A
-small slice kept of a large result still keeps all of that buffer alive. A recycled buffer's old content is never
-readable.
+A new large buffer costs a page fault for every page of it, more than reading into it. Up to 32 MiB (less three pages)
+glibc's allocator reuses freed memory by itself, and s3dlio leaves it to that. A larger buffer it maps anew every time,
+so those, up to 64 MiB, are kept when dropped and given to the next buffer of a near size (classes of 32, 40, 48, 56 and
+64 MiB): whole-object and range reads that go into one buffer, and generated data. Reads assembled from ranges (the range
+engine, the concurrent ranged S3 download, ranged Azure reads), the `direct://` bounce pool and `BufferPool` do not use
+it, and a buffer over 64 MiB is mapped anew each time, as a `Vec` of its size is. With another allocator than glibc
+everything is as correct; speed depends on that allocator. It never blocks: an empty or busy reserve means an ordinary
+allocation, so results you keep are yours for as long as you like. A small slice kept of a large result still keeps all
+of that buffer alive. A recycled buffer's old content is never readable.
 
 **What it can hold.** Memory in use is what you hold. Memory kept idle is at most the bound below **in each process**:
 64 worker processes can keep 64 times it. What has been idle for 5 s is freed and handed back to the system, also when

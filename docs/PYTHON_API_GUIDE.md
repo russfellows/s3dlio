@@ -780,10 +780,11 @@ the op-log.
 
 ### Recycled buffers
 
-The memory behind a large result (a `BytesView` from a read into one buffer, generated data) is reused for later ones
-once you drop it, so that it need not be faulted in again. Each process keeps up to 1 GiB, or 1/32 of its memory if
-less, and gives back what has been idle for 5 s. With many worker processes, lower `S3DLIO_BUFFER_RESERVE_MB`; 0 turns
-it off. See `Environment_Variables.md`.
+The memory behind a result of more than 32 MiB (less three pages) and up to 64 MiB (a `BytesView` from a read into one
+buffer, generated data) is reused for later ones once you drop it, so that it need not be faulted in again; smaller ones
+the system allocator reuses itself. Each process keeps up to 1 GiB, or 1/32 of its memory if less, and gives back what
+has been idle for 5 s. With many worker processes, lower `S3DLIO_BUFFER_RESERVE_MB`; 0 turns it off. See
+`Environment_Variables.md`.
 
 ### Page-aligned buffers
 

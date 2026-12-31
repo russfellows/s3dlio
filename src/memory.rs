@@ -118,8 +118,10 @@ fn raw_layout(bytes: usize, align: usize) -> Option<(Layout, bool)> {
 /// Deliberately NOT `Clone`: a derived clone would copy the pointer and free it twice.
 ///
 /// # Where the memory comes from
-/// Buffers of 256 KiB to 64 MiB are served from a process-wide reserve of dropped buffers where
-/// it has one, and go back to it when dropped (see `S3DLIO_BUFFER_RESERVE_MB`). Such a buffer
+/// Buffers above 32 MiB (less three pages) and up to 64 MiB, which the system allocator does not
+/// reuse, are served from a process-wide reserve of dropped buffers where it has one, and go back
+/// to it when dropped (see `S3DLIO_BUFFER_RESERVE_MB`). All others come from `malloc`, with room
+/// to align inside. Such a buffer
 /// may hold more memory than `len` (at most a quarter more). A slice kept of a large buffer
 /// keeps all of it alive, as it always did.
 ///

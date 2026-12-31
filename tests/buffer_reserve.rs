@@ -8,7 +8,9 @@
 
 use s3dlio::memory::{buffer_reserve_stats, page_size, AlignedBuf};
 
-const LEN: usize = 1 << 20;
+const LEN: usize = 40 << 20;
+/// The largest of these that the allocator is left to reuse itself.
+const BELOW: usize = 31 << 20;
 
 /// Fill a buffer with a mark and drop it, on this thread; its address.
 fn used_and_dropped(len: usize) -> usize {
@@ -21,6 +23,10 @@ fn used_and_dropped(len: usize) -> usize {
 fn a_dropped_buffer_is_reused_and_shows_nothing_of_its_past() {
     let limit = buffer_reserve_stats().limit_bytes;
     assert!(limit >= 4 * LEN, "the reserve is on: {limit}");
+
+    // What the allocator can reuse is left to it.
+    used_and_dropped(BELOW);
+    assert_eq!(buffer_reserve_stats().idle_bytes, 0);
 
     let first = used_and_dropped(LEN);
     assert!(buffer_reserve_stats().idle_bytes >= LEN);
@@ -49,9 +55,4 @@ fn a_dropped_buffer_is_reused_and_shows_nothing_of_its_past() {
     drop(held);
     let after = buffer_reserve_stats();
     assert!(after.idle_bytes <= after.limit_bytes, "{after:?}");
-
-    // Small buffers are left to the allocator.
-    let idle = after.idle_bytes;
-    used_and_dropped(64 << 10);
-    assert_eq!(buffer_reserve_stats().idle_bytes, idle);
 }

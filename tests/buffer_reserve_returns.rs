@@ -12,8 +12,8 @@
 use s3dlio::memory::{buffer_reserve_stats, page_size, set_buffer_reserve_limit, AlignedBuf};
 use std::time::Duration;
 
-const LEN: usize = 8 << 20;
-const COUNT: usize = 24;
+const LEN: usize = 40 << 20;
+const COUNT: usize = 5;
 const HELD_BYTES: usize = LEN * COUNT;
 /// Longer than the idle time and a sweep.
 const QUIET: Duration = Duration::from_secs(9);
