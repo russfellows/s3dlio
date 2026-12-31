@@ -14,7 +14,7 @@ Full-backend builds support the stable Azure Blob Storage Rust SDK 1.x API (1.1)
 
 ## Recent Releases
 
-- **v0.11.0** — `direct://` never falls back to buffered I/O (#318), generated data is truly random, and all buffers are page aligned (#312)
+- **v0.11.0** — `direct://` never falls back to buffered I/O (#318), generated data does not compress and differs for every object, and s3dlio's own buffers are page aligned (#312)
 - **v0.10.4** — Bug fixes and safeguards: `AWS_S3_ADDRESSING_STYLE` (virtual-hosted style) applies to every S3 request (#315), a recursive delete needs `--force` or a `*` (#227, behavior change), Python `create_direct_filesystem_writer` uses O_DIRECT (#311)
 - **v0.10.2** — Bug fixes: every `direct://` byte goes through O_DIRECT (small objects and stream tails), a failed multipart upload is aborted before the error returns, correct `compressed_bytes` on every backend (#296, #309, #225, #299) — [PR #310](https://github.com/russfellows/s3dlio/pull/310)
 - **v0.10.1** — Bug fixes: fork safety, Python exit crashes/aborts, stalled pooled connections, `LocalSet` sync wrappers, op-log restart, `get_into`/`head` for `file://` and `direct://` (#294, #295, #267, #276, #297, #298, #300, #302, #303, #304) — [PR #308](https://github.com/russfellows/s3dlio/pull/308)
