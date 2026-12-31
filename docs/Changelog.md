@@ -1,6 +1,6 @@
 # s3dlio Changelog
 
-## Version 0.11.0 — unreleased — `direct://` does direct I/O or returns the error (#318, behavior change); generated data is random and differs for every object; every buffer starts on a page (#312)
+## Version 0.11.0 — 2026-12-30 — `direct://` does direct I/O or returns the error (#318, behavior change); generated data is random and differs for every object; every buffer starts on a page (#312)
 
 **Read this before you update.** `direct://` no longer falls back to buffered I/O. The same seed gives other data than before. `put()` makes data
 for every object, so it needs memory for `max_in_flight` objects. A few public Rust constants of the old data generators are gone.
@@ -161,6 +161,33 @@ gone. `create_async_loader()` remains the loader to use.
   modules behind that are bound to its stand-in for `torch` (#305).
 - `host_form_store_creation_from_global_worker_does_not_deadlock` takes the lock of the tests that change environment variables: now and
   then another test removed the credentials it had just set.
+
+### Speed against 0.10.4
+
+One machine with two processors and an NVMe array (XFS), release builds, the order of the versions changed every round. GB/s, whole objects
+with `get()` on `direct://`:
+
+| Object size, reads at a time | 0.10.4 | 0.11.0 |
+|---|---|---|
+| 64 KiB, 64 | 2.6 | 2.6 |
+| 1 MiB, 1 | 1.8 | 3.3 |
+| 1 MiB, 64 | 5.6 | 27.9 |
+| 8 MiB, 64 | 9.4 | 109.5 |
+| 64 MiB, 8 | 12.1 | 110.4 |
+
+- `s3://` GET, range GET, `get_into`, PUT and multipart PUT, 64 KiB to 64 MiB, against one S3 server on the same machine: the same speed and CPU time.
+- `file://` from the page cache: the same up to 25 MiB; whole objects of 32 MiB about 5% slower, of 80 MiB about 13% slower.
+- Memory: a process that has read many `direct://` objects at once can keep more freed memory for reuse than before, as it
+  did for `file://` (64 reads of 4 MiB at a time: 0.8 GB, before 0.01 GB).
+
+### Validation
+
+- Rust, default features: 2137 passed, 0 failed, 60 ignored with the files on XFS; the library and direct I/O tests on ext4: 1175 passed, 0 failed.
+  `cargo fmt --check`, clippy (`--all-targets -D warnings`), `cargo check --features full-backends`.
+- Python 3.13, wheel from `build_pyo3.sh`, 16 test files at a time: 1724 passed, 1 failed; that one measures CPU time and passes alone (6 of 6 runs).
+- System call trace of 28 test programs on XFS and ext4: 4,520 direct reads and writes, all with page-aligned address, length and offset.
+- S3 content compared byte for byte up to 70 MiB, also with `curl` as the other side, in both directions.
+- A process limited to 2 GiB by its control group drops its large buffers and can use the memory again.
 
 ## Version 0.10.4 — 2026-12-18 — Bug fixes and safeguards: `AWS_S3_ADDRESSING_STYLE` applies to every S3 request (#315); a recursive delete needs `--force` or a `*` (#227, behavior change); Python `create_direct_filesystem_writer` uses O_DIRECT (#311)
 
