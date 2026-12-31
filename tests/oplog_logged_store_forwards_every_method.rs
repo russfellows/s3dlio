@@ -30,7 +30,8 @@ use bytes::Bytes;
 use common::oplog_rows::{ops, read_rows};
 use futures::stream::{self, Stream};
 use s3dlio::object_store::{
-    CompressionConfig, HeadMetadata, ObjectProperties, ObjectWriter, ReceiveProgress, WriterOptions,
+    CompressionConfig, HeadMetadata, ObjectProperties, ObjectWriter, ReceiveProgress,
+    TransferReport, WriterOptions,
 };
 use s3dlio::{
     finalize_op_logger, global_logger, init_op_logger, LoggedObjectStore, ObjectMetadata,
@@ -59,7 +60,9 @@ type Expectation = (
 const METHODS: &[Expectation] = &[
     ("get", &["GET"], &["get"]),
     ("get_range", &["GET_RANGE"], &["get_range"]),
-    ("put", &["PUT"], &["put"]),
+    // The wrapper uses one path for both.
+    ("put", &["PUT"], &["put_with_report"]),
+    ("put_with_report", &["PUT"], &["put_with_report"]),
     ("put_multipart", &["PUT"], &["put_multipart"]),
     ("list", &["LIST"], &["list"]),
     ("list_stream", &["LIST"], &["list_stream"]),
@@ -199,6 +202,10 @@ impl ObjectStore for CountingStore {
     async fn put(&self, _uri: &str, _data: Bytes) -> Result<()> {
         self.note("put");
         Ok(())
+    }
+    async fn put_with_report(&self, _uri: &str, _data: Bytes) -> Result<TransferReport> {
+        self.note("put_with_report");
+        Ok(TransferReport::default())
     }
     async fn put_multipart(&self, _uri: &str, _data: Bytes, _part: Option<usize>) -> Result<()> {
         self.note("put_multipart");
@@ -374,6 +381,12 @@ async fn call(store: &dyn ObjectStore, method: &str) {
         "get" => drop(store.get(uri).await.unwrap()),
         "get_range" => drop(store.get_range(uri, 0, Some(2)).await.unwrap()),
         "put" => store.put(uri, Bytes::from_static(b"abc")).await.unwrap(),
+        "put_with_report" => drop(
+            store
+                .put_with_report(uri, Bytes::from_static(b"abc"))
+                .await
+                .unwrap(),
+        ),
         "put_multipart" => store
             .put_multipart(uri, Bytes::from_static(b"abc"), None)
             .await
