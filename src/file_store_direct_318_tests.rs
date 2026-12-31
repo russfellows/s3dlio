@@ -493,7 +493,7 @@ async fn a_short_read_in_the_middle_of_a_file_is_an_error() {
 /// The three things every direct call must have on a page boundary: each one alone is caught.
 #[test]
 fn the_alignment_check_catches_address_length_and_offset() {
-    let page = system_page_size();
+    let page = crate::memory::page_size();
     assert!(check_direct_alignment(4 * page, page, 0).is_ok());
     for (addr, len, offset, what) in [
         (4 * page + 8, page, 0, "address"),
@@ -519,13 +519,13 @@ fn the_alignment_check_catches_address_length_and_offset() {
 fn an_unaligned_direct_call_is_not_sent() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("f");
-    std::fs::write(&path, vec![7u8; 4 * system_page_size()]).unwrap();
+    std::fs::write(&path, vec![7u8; 4 * crate::memory::page_size()]).unwrap();
     let file = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
         .open(&path)
         .unwrap();
-    let page = system_page_size();
+    let page = crate::memory::page_size();
     let mut buf = AlignedBuf::new_zeroed(2 * page, page).unwrap();
     for (skew, len, offset) in [(8, page, 0), (0, page - 1, 0), (0, page, 1)] {
         let ptr = crate::direct_bounce::SendPtr(unsafe { buf.as_mut_ptr().add(skew) });
@@ -711,4 +711,46 @@ async fn a_write_that_makes_no_progress_is_an_error() {
     .expect_err("no progress");
     assert!(format!("{err:#}").contains("no progress"), "{err:#}");
     assert_eq!(fault.hits(), 2, "tried once more, then gave up");
+}
+
+/// Every result starts on a page, buffered reads included (#312).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn every_result_starts_on_a_page() {
+    let Some(dir) = odirect_dir() else { return };
+    let path = dir.path().join("aligned.bin");
+    // Small enough for the allocator to give unaligned memory unless a page is asked for.
+    let data = pattern(3 * PAGE + 100);
+    std::fs::write(&path, &data).unwrap();
+    let buffered = ConfigurableFileSystemObjectStore::new(FileSystemConfig::default());
+    let opted_out = ConfigurableFileSystemObjectStore::new(FileSystemConfig {
+        min_io_size: MIB,
+        ..FileSystemConfig::direct_io()
+    });
+    let check = |got: Bytes, want: &[u8], what: &str| {
+        assert!(got == want, "{what}");
+        assert!(crate::memory::is_page_aligned(&got), "{what}");
+    };
+    let file = format!("file://{}", path.display());
+    // Several times over: an allocator may happen to start one buffer on a page.
+    let mut kept = Vec::new();
+    for _ in 0..8 {
+        for (name, store, uri) in [
+            ("buffered", &buffered, &file),
+            ("opted out", &opted_out, &uri(&path)),
+            ("direct", &store(), &uri(&path)),
+        ] {
+            let whole = store.get(uri).await.unwrap();
+            kept.push(whole.clone());
+            check(whole, &data, name);
+            let tail = store.get_range(uri, 0, None).await.unwrap();
+            kept.push(tail.clone());
+            check(tail, &data, name);
+        }
+        let part = buffered
+            .get_range(&file, PAGE as u64, Some(100))
+            .await
+            .unwrap();
+        kept.push(part.clone());
+        check(part, &data[PAGE..PAGE + 100], "buffered range");
+    }
 }

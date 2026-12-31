@@ -4,7 +4,7 @@
 // SPDX-FileCopyrightText: 2025 Russ Fellows <russ.fellows@gmail.com>
 
 use crate::checksum::Crc32c;
-use crate::memory::{AlignedAllocError, AlignedBuf, BufferPool, BufferPoolConfig};
+use crate::memory::{page_size, AlignedAllocError, AlignedBuf, BufferPool, BufferPoolConfig};
 use crate::object_store::WriterOptions;
 use crate::range_engine_generic::{RangeEngine, RangeEngineConfig};
 use crate::runtime_support::blocking_io;
@@ -21,7 +21,7 @@ use tracing::{debug, info, trace, warn};
 
 use crate::constants::{
     DEFAULT_DIRECTIO_RANGE_ENGINE_THRESHOLD, DEFAULT_DIRECT_IO_WRITER_STAGING_SIZE,
-    DEFAULT_PAGE_SIZE, MAX_SINGLE_IO_BYTES,
+    MAX_SINGLE_IO_BYTES,
 };
 use crate::object_store::{
     CompressionConfig, HeadMetadata, ObjectMetadata, ObjectStore, ObjectWriter, ReceiveProgress,
@@ -76,7 +76,7 @@ pub struct FileSystemConfig {
 impl Default for FileSystemConfig {
     fn default() -> Self {
         // Get system page size for proper alignment
-        let page_size = get_system_page_size();
+        let page_size = page_size();
 
         Self {
             direct_io: false,
@@ -96,7 +96,7 @@ impl Default for FileSystemConfig {
 impl FileSystemConfig {
     /// Create a new configuration with O_DIRECT enabled for AI/ML workloads
     pub fn direct_io() -> Self {
-        let page_size = get_system_page_size();
+        let page_size = page_size();
 
         // Create buffer pool for DirectIO operations (v0.9.9+)
         // Pool size matches range concurrency to avoid blocking
@@ -127,7 +127,7 @@ impl FileSystemConfig {
 
     /// Create a configuration optimized for high-performance AI/ML workloads
     pub fn high_performance() -> Self {
-        let page_size = get_system_page_size();
+        let page_size = page_size();
 
         // Create buffer pool for high-performance DirectIO (v0.9.9+)
         let buffer_pool = BufferPoolConfig {
@@ -157,47 +157,13 @@ impl FileSystemConfig {
 }
 
 /// Get the system page size for proper O_DIRECT alignment
-/// The system page size (the O_DIRECT alignment default).
-pub(crate) fn system_page_size() -> usize {
-    get_system_page_size()
-}
-
-/// Get the system page size for proper O_DIRECT alignment
-fn get_system_page_size() -> usize {
-    #[cfg(unix)]
-    {
-        unsafe {
-            let page_size = libc::sysconf(libc::_SC_PAGESIZE);
-            if page_size > 0 {
-                let detected_size = page_size as usize;
-
-                // Validate the detected page size is within reasonable bounds
-                // Most systems use 4KB pages, some use 8KB, 16KB, or 64KB
-                if (512..=65536).contains(&detected_size) && detected_size.is_power_of_two() {
-                    detected_size
-                } else {
-                    // Invalid page size detected, use safe default
-                    DEFAULT_PAGE_SIZE
-                }
-            } else {
-                DEFAULT_PAGE_SIZE // Fallback if sysconf fails
-            }
-        }
-    }
-
-    #[cfg(not(unix))]
-    {
-        DEFAULT_PAGE_SIZE // Default fallback for non-Unix systems
-    }
-}
-
 /// The alignment of every direct transfer: the configured one, raised to at least the system
 /// page size and to a power of two. Devices with 4 KiB sectors refuse anything smaller.
 pub(crate) fn direct_alignment(configured: usize) -> usize {
-    let at_least_a_page = configured.max(system_page_size());
+    let at_least_a_page = configured.max(page_size());
     at_least_a_page
         .checked_next_power_of_two()
-        .unwrap_or_else(system_page_size)
+        .unwrap_or_else(page_size)
 }
 
 /// The one check every O_DIRECT read and write passes: the buffer address, the length and the
@@ -205,7 +171,7 @@ pub(crate) fn direct_alignment(configured: usize) -> usize {
 /// `InvalidInput` and never sent.
 pub(crate) fn check_direct_alignment(addr: usize, len: usize, offset: u64) -> std::io::Result<()> {
     static PAGE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    let page = *PAGE.get_or_init(system_page_size);
+    let page = *PAGE.get_or_init(page_size);
     if addr.is_multiple_of(page) && len.is_multiple_of(page) && offset.is_multiple_of(page as u64) {
         return Ok(());
     }
@@ -355,7 +321,7 @@ fn probe_direct_io(dir: &Path) -> std::io::Result<()> {
         since_epoch.as_nanos(),
         PROBES.fetch_add(1, Ordering::Relaxed)
     ));
-    let page = system_page_size();
+    let page = page_size();
     let block = AlignedBuf::new_zeroed(page, page).map_err(std::io::Error::other)?;
     let written = std::fs::OpenOptions::new()
         .write(true)
@@ -418,7 +384,7 @@ fn sync_file(file: &std::fs::File) -> std::io::Result<()> {
 #[cfg(unix)]
 fn write_all_at(file: &std::fs::File, buf: &[u8], offset: u64) -> std::io::Result<()> {
     use std::os::unix::fs::FileExt;
-    let page = system_page_size();
+    let page = page_size();
     let mut done = 0;
     // Where a short write has already gained nothing once.
     let mut stuck_at = None;
@@ -695,42 +661,35 @@ fn write_all_direct_with(
     Ok(())
 }
 
-/// Range read of a store with `direct_io` off: plain `std::fs` positional
-/// reads in a blocking task, straight into the destination Vec that becomes the returned `Bytes`
-/// (Rule #1: `tokio::fs::File::read*` would copy every byte through tokio's internal buffer).
+/// Range read of a store with `direct_io` off: plain `std::fs` reads in a blocking task,
+/// straight into the page-aligned buffer that becomes the returned `Bytes` (Rule #1:
+/// `tokio::fs::File::read*` would copy every byte through tokio's internal buffer).
 /// `Some(len)` reads `len` bytes, clamped to the end of the file (so `u64::MAX`, or any length
 /// beyond the end, means "to the end of the file", as it does on `file://`; an offset at or past
 /// the end is an empty result); `None` reads to the end of the file. The destination is
 /// allocated fallibly: an impossible size is an error, never an allocation panic.
 async fn read_range_buffered(path: &Path, offset: u64, length: Option<u64>) -> Result<Bytes> {
     let path = path.to_owned();
-    let data = tokio::task::spawn_blocking(move || -> Result<Vec<u8>> {
-        use std::io::{Read, Seek};
+    tokio::task::spawn_blocking(move || -> Result<Bytes> {
+        use std::io::Seek;
         let mut file = std::fs::File::open(&path)?;
-        match length {
+        let remaining = file.metadata()?.len().saturating_sub(offset);
+        file.seek(std::io::SeekFrom::Start(offset))?;
+        let data = match length {
             Some(len) => {
-                let remaining = file.metadata()?.len().saturating_sub(offset);
                 let want = len.min(remaining);
-                let want = usize::try_from(want)
-                    .map_err(|_| anyhow::anyhow!("range read of {want} bytes is too large"))?;
-                let mut buffer = Vec::new();
-                buffer.try_reserve_exact(want).map_err(|_| {
-                    anyhow::anyhow!("cannot allocate {want} bytes for the range read")
-                })?;
-                buffer.resize(want, 0);
-                crate::file_store::read_exact_at_std(&file, &mut buffer, offset)?;
-                Ok(buffer)
+                let too_big = || anyhow::anyhow!("cannot allocate {want} bytes for the range read");
+                let want = usize::try_from(want).map_err(|_| too_big())?;
+                let mut buffer =
+                    crate::memory::PageVec::with_capacity(want).map_err(|_| too_big())?;
+                crate::memory::read_exact_into(&mut file, &mut buffer, want)?;
+                buffer
             }
-            None => {
-                let mut buffer = Vec::new();
-                file.seek(std::io::SeekFrom::Start(offset))?;
-                file.read_to_end(&mut buffer)?;
-                Ok(buffer)
-            }
-        }
+            None => crate::memory::read_to_page_vec(&mut file, remaining)?,
+        };
+        Ok(data.into_bytes())
     })
-    .await??;
-    Ok(Bytes::from(data))
+    .await?
 }
 
 /// The error of a read that found less than the file held when it was asked for.
@@ -820,7 +779,7 @@ pub(crate) unsafe fn read_until(
 ) -> std::io::Result<usize> {
     use crate::direct_bounce::SendPtr;
 
-    let page = system_page_size();
+    let page = page_size();
     // The most one call asks for, itself whole pages.
     let max_io = round_down(MAX_SINGLE_IO_BYTES, page);
     let mut total = 0usize;
@@ -1574,8 +1533,7 @@ impl ConfigurableFileSystemObjectStore {
     /// Read a whole file: with O_DIRECT when configured, and then only with O_DIRECT (#318).
     async fn read_file_direct(&self, path: &Path) -> Result<Bytes> {
         if !self.config.direct_io {
-            let data = fs::read(path).await?;
-            return Ok(Bytes::from(data));
+            return Ok(crate::memory::read_file(path.to_owned()).await?);
         }
 
         let metadata = fs::metadata(path)
@@ -1587,7 +1545,7 @@ impl ConfigurableFileSystemObjectStore {
         }
         // Only the explicit opt-out sends a small object through the page cache (default 0: never).
         if file_size < self.config.min_io_size {
-            return Ok(Bytes::from(fs::read(path).await?));
+            return Ok(crate::memory::read_file(path.to_owned()).await?);
         }
         self.try_read_file_direct(path, file_size)
             .await
@@ -1905,7 +1863,7 @@ impl ConfigurableFileSystemObjectStore {
                         // Pooled buffer: it must go back to the pool, so the subrange is copied out
                         // (the one unavoidable copy of the bounded-pool design: the pool buffer is
                         // reused for the next read, so handing it out would drain the pool).
-                        let mut out = BytesMut::with_capacity(end - start);
+                        let mut out = crate::memory::page_bytes_mut(end - start);
                         // SAFETY: `[start, end)` is inside `[0, bytes_read)`, which pread initialised.
                         out.extend_from_slice(unsafe {
                             std::slice::from_raw_parts(ptr.add(start), end - start)
@@ -3764,7 +3722,7 @@ mod direct_alignment_tests {
 
     #[test]
     fn the_direct_alignment_is_never_below_a_page() {
-        let page = system_page_size();
+        let page = page_size();
         for configured in [
             0,
             1,

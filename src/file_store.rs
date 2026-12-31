@@ -100,31 +100,6 @@ pub struct FileSystemObjectStore {
     size_cache: Arc<crate::object_size_cache::ObjectSizeCache>,
 }
 
-/// Fill `buf` completely from `file` starting at byte `offset` with positional reads
-/// (`pread(2)`), straight into the caller's memory; an end of file before `buf` is full is an
-/// `UnexpectedEof` error.
-#[cfg(unix)]
-pub(crate) fn read_exact_at_std(
-    file: &std::fs::File,
-    buf: &mut [u8],
-    offset: u64,
-) -> std::io::Result<()> {
-    use std::os::unix::fs::FileExt;
-    file.read_exact_at(buf, offset)
-}
-
-#[cfg(not(unix))]
-pub(crate) fn read_exact_at_std(
-    file: &std::fs::File,
-    buf: &mut [u8],
-    offset: u64,
-) -> std::io::Result<()> {
-    use std::io::{Read, Seek};
-    let mut file = file;
-    file.seek(std::io::SeekFrom::Start(offset))?;
-    file.read_exact(buf)
-}
-
 /// Read from `file` at byte `offset` into `buf` with positional reads (`pread(2)`) until `buf`
 /// is full or the file ends; returns the number of bytes read (less than `buf.len()` only at the
 /// end of the file). Straight into the caller's memory: nothing is buffered or copied.
