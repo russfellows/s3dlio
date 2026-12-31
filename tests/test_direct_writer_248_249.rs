@@ -5,8 +5,8 @@
 //
 // #248: `create_aligned_buffer` allocated with a 4096-aligned Layout and the buffer was later
 //       freed through a `Vec` with an alignment-1 layout (undefined behaviour). A global
-//       allocator here records the alignment of every over-aligned allocation and counts any
-//       deallocation or reallocation that uses a different one.
+//       allocator here records the layout of every large allocation and counts any
+//       deallocation or reallocation that uses a different size or alignment.
 // #249: the direct:// streaming writer copied every chunk (`chunk.to_vec()`) and fsynced on
 //       every flush. Large allocations are counted (a per-chunk copy shows up as one per
 //       chunk) and write() system calls come from /proc/self/io. (The fsync count has a
@@ -26,12 +26,17 @@ const SLOTS: usize = 1 << 14;
 /// Marks a freed slot: the probe chain through it continues (a plain 0 would end the chain
 /// and hide later entries); `record` may reuse it.
 const TOMBSTONE: usize = usize::MAX;
-const OVER_ALIGNED: usize = 64;
+/// Allocations from this size are recorded: the writer's buffers are among them.
+const RECORDED: usize = 64 * 1024;
 const BIG: usize = 1024 * 1024;
 
 struct Tracking {
     ptrs: [AtomicUsize; SLOTS],
     aligns: [AtomicUsize; SLOTS],
+    sizes: [AtomicUsize; SLOTS],
+    /// Recorded allocations of the shape a page-aligned buffer has: whole pages, asked for
+    /// with pointer alignment only (`memory::aligned_alloc`).
+    page_buffers: AtomicUsize,
     mismatches: AtomicUsize,
     big_allocs: AtomicUsize,
     live: AtomicUsize,
@@ -46,6 +51,8 @@ impl Tracking {
         Self {
             ptrs: [ZERO; SLOTS],
             aligns: [ZERO; SLOTS],
+            sizes: [ZERO; SLOTS],
+            page_buffers: AtomicUsize::new(0),
             mismatches: AtomicUsize::new(0),
             big_allocs: AtomicUsize::new(0),
             live: AtomicUsize::new(0),
@@ -59,7 +66,12 @@ impl Tracking {
         if layout.size() >= BIG {
             self.big_allocs.fetch_add(1, Ordering::Relaxed);
         }
-        if layout.align() >= OVER_ALIGNED {
+        if layout.size() >= RECORDED {
+            if layout.align() == std::mem::align_of::<usize>()
+                && layout.size().is_multiple_of(ALIGN)
+            {
+                self.page_buffers.fetch_add(1, Ordering::Relaxed);
+            }
             let start = (ptr as usize >> 6) % SLOTS;
             for i in 0..SLOTS {
                 let slot = (start + i) % SLOTS;
@@ -70,6 +82,7 @@ impl Tracking {
                         .is_ok()
                 {
                     self.aligns[slot].store(layout.align(), Ordering::Release);
+                    self.sizes[slot].store(layout.size(), Ordering::Release);
                     return;
                 }
             }
@@ -83,7 +96,9 @@ impl Tracking {
             let slot = (start + i) % SLOTS;
             let p = self.ptrs[slot].load(Ordering::Acquire);
             if p == ptr as usize {
-                if self.aligns[slot].load(Ordering::Acquire) != layout.align() {
+                if self.aligns[slot].load(Ordering::Acquire) != layout.align()
+                    || self.sizes[slot].load(Ordering::Acquire) != layout.size()
+                {
                     self.mismatches.fetch_add(1, Ordering::Relaxed);
                 }
                 self.ptrs[slot].store(TOMBSTONE, Ordering::Release);
@@ -173,6 +188,9 @@ async fn writer_frees_every_aligned_allocation_with_its_own_layout() {
     let Some(dir) = scratch_dir() else { return };
     let path = dir.path().join("w.bin");
     let before = ALLOC.mismatches.load(Ordering::Relaxed);
+    let buffers = ALLOC.page_buffers.load(Ordering::Relaxed);
+    // Recycling off: the writer's large staging buffer would be kept, not freed.
+    s3dlio::memory::set_buffer_reserve_limit(0);
     {
         let mut w = Box::new(
             DirectIOWriter::new(path.clone(), direct_config())
@@ -196,10 +214,14 @@ async fn writer_frees_every_aligned_allocation_with_its_own_layout() {
         w.write_chunk(&vec![1u8; 3 * MIB]).await.unwrap();
         w.cancel().await.unwrap();
     }
+    assert!(
+        ALLOC.page_buffers.load(Ordering::Relaxed) > buffers,
+        "none of the writer's buffers was recorded: nothing is proven"
+    );
     let bad = ALLOC.mismatches.load(Ordering::Relaxed) - before;
     assert_eq!(
         bad, 0,
-        "{bad} over-aligned allocation(s) were freed with a different layout (#248)"
+        "{bad} allocation(s) were freed with a different layout (#248)"
     );
 }
 

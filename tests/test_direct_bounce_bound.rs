@@ -8,9 +8,9 @@
 // buffers, GET destinations or writer staging - see direct_bounce.rs) under mixed concurrent GETs
 // and PUTs WITH CANCELLATIONS, measured independently of throughput:
 //   * by the pool's own gauge (`BounceStats::peak_leased_bytes`, updated at every lease), and
-//   * independently, by a global allocator that tracks the live bytes of every 4096-aligned
-//     allocation of exactly the bounce-buffer size (the pool's buffers; GET destinations and
-//     tails have other sizes).
+//   * independently, by a global allocator that tracks the live bytes of every allocation of
+//     the bounce buffers' layout (the pool's buffers; GET destinations and tails have other
+//     sizes).
 // Both must stay <= `bounce_memory_cap()` = nodes x pairs x 2 x size. After the storm every lease
 // must be back (RAII: success, error and cancelled futures alike).
 
@@ -32,6 +32,10 @@ use std::time::{Duration, Instant};
 const MIB: usize = 1024 * 1024;
 const BUF: usize = 4 * MIB;
 const PAIRS: usize = 2;
+/// How a page-aligned buffer of `BUF` bytes is asked of the allocator: a page larger, only
+/// pointer aligned, aligned inside (`memory::aligned_alloc`).
+const POOL_SIZE: usize = BUF + 4096;
+const POOL_ALIGN: usize = std::mem::align_of::<usize>();
 
 struct Tracking {
     live: AtomicUsize,
@@ -40,7 +44,7 @@ struct Tracking {
 
 impl Tracking {
     fn is_bounce(layout: &Layout) -> bool {
-        layout.align() == 4096 && layout.size() == BUF
+        layout.align() == POOL_ALIGN && layout.size() == POOL_SIZE
     }
 }
 
@@ -220,6 +224,10 @@ async fn peak_live_bounce_bytes_never_exceed_the_cap_under_mixed_cancelled_traff
         after.peak_leased_bytes
     );
     assert!(
+        ALLOC.peak.load(Ordering::SeqCst) >= 2 * PAIRS * BUF,
+        "the tracker did not see the pool's buffers: the bound below would prove nothing"
+    );
+    assert!(
         ALLOC.peak.load(Ordering::SeqCst) <= cap,
         "allocator: peak live bounce bytes {} > cap {cap}",
         ALLOC.peak.load(Ordering::SeqCst)
@@ -241,7 +249,7 @@ async fn peak_live_bounce_bytes_never_exceed_the_cap_under_mixed_cancelled_traff
 /// the cap must push its peak above the cap; otherwise the bound assertion above proves nothing.
 fn the_allocator_tracker_detects_an_overshoot() {
     let cap_buffers = 4usize;
-    let layout = Layout::from_size_align(BUF, 4096).unwrap();
+    let layout = Layout::from_size_align(POOL_SIZE, POOL_ALIGN).unwrap();
     let before_live = ALLOC.live.load(Ordering::SeqCst);
     ALLOC.peak.store(before_live, Ordering::SeqCst);
     let held: Vec<*mut u8> = (0..cap_buffers + 1)

@@ -94,6 +94,8 @@ static ALLOCATOR: Counting = Counting;
 /// Run `fut`, returning the peak of bytes live at once (above the start of the window) on every
 /// thread except the mock server's.
 async fn measured<T>(fut: impl std::future::Future<Output = T>) -> (T, usize) {
+    // Recycling off: a recycled buffer is not allocated, so it would not be counted.
+    s3dlio::memory::set_buffer_reserve_limit(0);
     LIVE.store(0, Ordering::Relaxed);
     PEAK.store(0, Ordering::Relaxed);
     TRACKING.store(true, Ordering::SeqCst);

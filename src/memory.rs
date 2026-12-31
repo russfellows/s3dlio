@@ -9,12 +9,105 @@ use std::alloc::{alloc, alloc_zeroed, dealloc, Layout};
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
+use std::time::Instant;
 use tokio::sync::{mpsc, Semaphore};
+
+/// What the reserve that [`AlignedBuf`] recycles its memory through holds. More may be added.
+#[derive(Debug, Clone, Copy, Default)]
+#[non_exhaustive]
+pub struct BufferReserveStats {
+    /// Bytes kept, waiting to be used again.
+    pub idle_bytes: usize,
+    /// The most that are kept; 0: the reserve is off (`S3DLIO_BUFFER_RESERVE_MB`).
+    pub limit_bytes: usize,
+    /// Buffers served from the reserve since the process started.
+    pub reused: u64,
+}
+
+/// Set how many bytes of dropped buffers may be kept for reuse, from now on, in place of
+/// `S3DLIO_BUFFER_RESERVE_MB`; 0 turns recycling off.
+pub fn set_buffer_reserve_limit(bytes: usize) {
+    buffer_reserve::set_limit_bytes(bytes);
+}
+
+/// The state of the buffer reserve.
+pub fn buffer_reserve_stats() -> BufferReserveStats {
+    BufferReserveStats {
+        idle_bytes: RESERVE.idle_bytes(),
+        limit_bytes: limit_bytes(),
+        reused: RESERVE.reused(),
+    }
+}
 
 // Import global runtime handle so BufferPool pre-allocation uses the same
 // dedicated s3dlio runtime as all other async operations (S3, file://, direct://).
+use crate::buffer_reserve::{self, limit_bytes, Class, RESERVE};
 use crate::constants::{DEFAULT_PAGE_SIZE, HUGE_PAGE_BYTES, HUGE_PAGE_MIN_BYTES};
 use crate::s3_client::global_rt_handle;
+
+/// `bytes` of memory aligned to `align`, from an ordinary `malloc` with room to align inside it.
+///
+/// Not `memalign`: glibc raises its `mmap` threshold to the size of a freed mapped block, so that
+/// the next of that size comes from its arenas, already faulted in. An aligned request asks for
+/// more (size plus alignment) than the block it leaves behind to free, so the threshold never
+/// reaches it: every large buffer was mapped, faulted page by page and unmapped again. A `Vec`
+/// (a plain `malloc`) is reused, and this is one.
+///
+/// Returns `None` when there is no memory. `bytes` must not be 0. Free with [`aligned_free`].
+pub(crate) fn aligned_alloc(bytes: usize, align: usize, zeroed: bool) -> Option<NonNull<u8>> {
+    let (layout, padded) = raw_layout(bytes, align)?;
+    // SAFETY: `layout` has a non-zero size.
+    let base = NonNull::new(unsafe {
+        if zeroed {
+            alloc_zeroed(layout)
+        } else {
+            alloc(layout)
+        }
+    })?;
+    if !padded {
+        return Some(base);
+    }
+    // SAFETY: `layout` has `align` bytes more than `bytes`, and `base` is at least pointer
+    // aligned, so the next multiple of `align` past a pointer's room is inside them.
+    unsafe {
+        let past = base.as_ptr().add(size_of::<*mut u8>());
+        let ptr = past.add(past.align_offset(align));
+        ptr.cast::<*mut u8>().sub(1).write(base.as_ptr());
+        NonNull::new(ptr)
+    }
+}
+
+/// # Safety
+/// `ptr` came from [`aligned_alloc`] with these `bytes` and `align`, and is not used again.
+pub(crate) unsafe fn aligned_free(ptr: NonNull<u8>, bytes: usize, align: usize) {
+    let Some((layout, padded)) = raw_layout(bytes, align) else {
+        return; // no such allocation was ever made
+    };
+    // SAFETY: a padded block keeps its start just before `ptr`; `layout` is the one it was
+    // allocated with.
+    unsafe {
+        let base = if padded {
+            ptr.as_ptr().cast::<*mut u8>().sub(1).read()
+        } else {
+            ptr.as_ptr()
+        };
+        dealloc(base, layout);
+    }
+}
+
+/// What is asked of the allocator for `bytes` aligned to `align`, and whether it is padded.
+/// Alignments `malloc` gives by itself need nothing.
+fn raw_layout(bytes: usize, align: usize) -> Option<(Layout, bool)> {
+    if align <= 2 * size_of::<usize>() {
+        return Layout::from_size_align(bytes, align)
+            .ok()
+            .map(|l| (l, false));
+    }
+    let size = bytes.checked_add(align)?;
+    Layout::from_size_align(size, align_of::<usize>())
+        .ok()
+        .map(|l| (l, true))
+}
 
 /// Aligned memory buffer suitable for O_DIRECT I/O and zero-copy operations
 ///
@@ -23,6 +116,14 @@ use crate::s3_client::global_rt_handle;
 /// for memory-only operations.
 ///
 /// Deliberately NOT `Clone`: a derived clone would copy the pointer and free it twice.
+///
+/// # Where the memory comes from
+/// Buffers above 32 MiB (less three pages) and up to 64 MiB, which the system allocator does not
+/// reuse, are served from a process-wide reserve of dropped buffers where it has one, and go back
+/// to it when dropped (see `S3DLIO_BUFFER_RESERVE_MB`). All others come from `malloc`, with room
+/// to align inside. Such a buffer
+/// may hold more memory than `len` (at most a quarter more). A slice kept of a large buffer
+/// keeps all of it alive, as it always did.
 ///
 /// # Initialisation
 /// [`AlignedBuf::new`] does not touch the memory (so a 1 GiB buffer costs nothing until it is
@@ -36,8 +137,14 @@ use crate::s3_client::global_rt_handle;
 pub struct AlignedBuf {
     ptr: NonNull<u8>,
     len: usize,
+    /// What was allocated.
     layout: Layout,
-    /// Set once every byte is initialised (zero-filled or declared written).
+    /// The alignment that was asked for; the allocation's may be larger.
+    align: usize,
+    /// Set when the allocation is one of the reserve's, to go back there.
+    class: Option<Class>,
+    /// Set once every byte is initialised (zero-filled or declared written). A recycled
+    /// allocation starts unset: it holds the last owner's bytes.
     init: OnceLock<()>,
 }
 
@@ -56,6 +163,38 @@ impl AlignedBuf {
     /// * `align` - Alignment requirement (typically 4096 for O_DIRECT)
     pub fn new(len: usize, align: usize) -> Result<Self, AlignedAllocError> {
         let err = AlignedAllocError { len, align };
+        // Refuses a bad alignment or size, whatever serves the request.
+        Layout::from_size_align(len, align).map_err(|_| err)?;
+        buffer_reserve::tick();
+        match Class::of(len).filter(|c| align <= c.align() && c.bytes <= limit_bytes()) {
+            Some(class) => {
+                let ptr = RESERVE
+                    .take(class, Instant::now())
+                    .or_else(|| buffer_reserve::allocate(class, len));
+                let Some(ptr) = ptr else {
+                    return Self::new_fresh(len, align);
+                };
+                Ok(Self {
+                    ptr,
+                    len,
+                    // SAFETY: a class's size and alignment are a valid layout.
+                    layout: unsafe {
+                        Layout::from_size_align_unchecked(class.bytes, class.align())
+                    },
+                    align,
+                    class: Some(class),
+                    init: OnceLock::new(),
+                })
+            }
+            None => Self::new_fresh(len, align),
+        }
+    }
+
+    /// [`new`](Self::new) past the reserve: memory that no one has used, not rounded up, and
+    /// freed on drop. For buffers that live as long as a pool, and those to be bound to a NUMA
+    /// node by their first touch.
+    pub(crate) fn new_fresh(len: usize, align: usize) -> Result<Self, AlignedAllocError> {
+        let err = AlignedAllocError { len, align };
         let layout = Layout::from_size_align(len, align).map_err(|_| err)?;
         if len == 0 {
             // `alloc` with a zero-size layout is undefined behaviour: own nothing.
@@ -64,16 +203,18 @@ impl AlignedBuf {
                 ptr,
                 len,
                 layout,
+                align,
+                class: None,
                 init: OnceLock::from(()),
             });
         }
-        // SAFETY: `layout` has a non-zero size.
-        let raw_ptr = unsafe { alloc(layout) };
-        let ptr = NonNull::new(raw_ptr).ok_or(err)?;
+        let ptr = aligned_alloc(len, align, false).ok_or(err)?;
         Ok(Self {
             ptr,
             len,
             layout,
+            align,
+            class: None,
             init: OnceLock::new(),
         })
     }
@@ -86,6 +227,8 @@ impl AlignedBuf {
             ptr,
             len: 0,
             layout: Layout::from_size_align(0, align).unwrap_or(Layout::new::<()>()),
+            align,
+            class: None,
             init: OnceLock::from(()),
         }
     }
@@ -97,12 +240,13 @@ impl AlignedBuf {
         if len == 0 {
             return Self::new(0, align);
         }
-        // SAFETY: `layout` has a non-zero size.
-        let ptr = NonNull::new(unsafe { alloc_zeroed(layout) }).ok_or(err)?;
+        let ptr = aligned_alloc(len, align, true).ok_or(err)?;
         Ok(Self {
             ptr,
             len,
             layout,
+            align,
+            class: None,
             init: OnceLock::from(()),
         })
     }
@@ -149,7 +293,7 @@ impl AlignedBuf {
 
     /// Get the buffer alignment
     pub fn align(&self) -> usize {
-        self.layout.align()
+        self.align
     }
 
     /// Get raw pointer (for advanced use cases)
@@ -165,11 +309,16 @@ impl AlignedBuf {
 
 impl Drop for AlignedBuf {
     fn drop(&mut self) {
-        if self.layout.size() != 0 {
-            // SAFETY: allocated in `new` with exactly this layout.
-            unsafe {
-                dealloc(self.ptr.as_ptr(), self.layout);
+        if let Some(class) = self.class {
+            if RESERVE.give(class, self.ptr, limit_bytes(), Instant::now()) {
+                buffer_reserve::tick();
+                return;
             }
+        }
+        buffer_reserve::tick();
+        if self.layout.size() != 0 {
+            // SAFETY: allocated with this size and alignment, and dropped once.
+            unsafe { aligned_free(self.ptr, self.layout.size(), self.layout.align()) };
         }
     }
 }
@@ -283,7 +432,7 @@ impl BufferPool {
         let pool_clone = pool.clone();
         global_rt_handle().spawn(async move {
             for _ in 0..capacity {
-                let Ok(buf) = AlignedBuf::new(buf_len, align) else {
+                let Ok(buf) = AlignedBuf::new_fresh(buf_len, align) else {
                     break; // out of memory: `take()` reports it to the caller that needs a buffer
                 };
                 if pool_clone.tx.send(buf).await.is_err() {
@@ -321,7 +470,7 @@ impl BufferPool {
         let buf = match idle {
             Some(buf) => buf,
             // Pool is temporarily empty, allocate a new one
-            None => AlignedBuf::new(self.buf_len, self.align)?,
+            None => AlignedBuf::new_fresh(self.buf_len, self.align)?,
         };
         Ok(PooledBuf {
             buf: std::mem::ManuallyDrop::new(buf),
@@ -499,6 +648,25 @@ pub(crate) fn address_is_page_aligned(ptr: *const u8) -> bool {
     (ptr as usize).is_multiple_of(page_size())
 }
 
+/// A warning the caller must see: to `tracing` if logging was set up (which then decides, by the
+/// level chosen, whether to show it), else one line on stderr (a program, a Python one above all,
+/// that set up no logging would hear nothing). Written with a raw `write(2)`, as the fork warning
+/// is: no lock that a fork could have left held.
+fn warn_visibly(message: &str) {
+    if tracing::dispatcher::has_been_set() {
+        tracing::warn!("{message}");
+        return;
+    }
+    let line = format!("s3dlio: warning: {message}\n");
+    #[cfg(unix)]
+    {
+        // SAFETY: a plain write of a live buffer to fd 2; a failure is ignored.
+        let _ = unsafe { libc::write(2, line.as_ptr().cast(), line.len()) };
+    }
+    #[cfg(not(unix))]
+    eprint!("{line}");
+}
+
 /// What to do with memory of the CALLER's that does not start on a page, where a `direct://`
 /// transfer of it needs a copy: `S3DLIO_DIRECT_IO_UNALIGNED` =
 /// `warn` (default), `allow` or `error`.
@@ -533,9 +701,9 @@ impl UnalignedPolicy {
         Self::parse(&raw).unwrap_or_else(|| {
             static REPORTED: AtomicBool = AtomicBool::new(false);
             if !REPORTED.swap(true, Ordering::Relaxed) {
-                tracing::warn!(
+                warn_visibly(&format!(
                     "{ENV_DIRECT_IO_UNALIGNED}={raw:?} is not warn, allow or error: using warn"
-                );
+                ));
             }
             Self::default()
         })
@@ -589,12 +757,12 @@ pub fn check_caller_buffer(
         UnalignedPolicy::Allow => {}
         UnalignedPolicy::Warn => {
             if !REPORTED.swap(true, Ordering::Relaxed) {
-                tracing::warn!(
+                warn_visibly(&format!(
                     "{what}: the caller's buffer does not start on a page ({len} bytes): a \
                      direct:// transfer of it needs a copy. s3dlio.aligned_buffer(size) gives a \
                      buffer that does not. {ENV_DIRECT_IO_UNALIGNED}=allow silences this, \
                      =error refuses such buffers. Reported once per process."
-                );
+                ));
             }
         }
         UnalignedPolicy::Error => {
@@ -610,7 +778,12 @@ pub fn check_caller_buffer(
 }
 
 mod sealed {
-    pub trait Sealed {}
+    pub trait Sealed {
+        /// Where the memory starts and how long it is, without reading or writing it: a slice
+        /// of an `AlignedBuf` zero-fills one that is not yet declared initialised, losing what
+        /// was written through the raw pointer.
+        fn extent(&self) -> (*const u8, usize);
+    }
 }
 
 /// The buffer types that [`PageAligned`] can hold: ones that give the same memory on every
@@ -623,7 +796,11 @@ pub trait PageSource: sealed::Sealed {
 
 macro_rules! page_sources {
     ($($t:ty),+) => {$(
-        impl sealed::Sealed for $t {}
+        impl sealed::Sealed for $t {
+            fn extent(&self) -> (*const u8, usize) {
+                (self.as_ptr(), self.len())
+            }
+        }
         impl PageSource for $t {
             fn source_bytes(&self) -> &[u8] {
                 self.as_ref()
@@ -640,7 +817,11 @@ macro_rules! page_sources {
 
 page_sources!(Bytes, Vec<u8>);
 
-impl sealed::Sealed for &[u8] {}
+impl sealed::Sealed for &[u8] {
+    fn extent(&self) -> (*const u8, usize) {
+        (self.as_ptr(), self.len())
+    }
+}
 impl PageSource for &[u8] {
     fn source_bytes(&self) -> &[u8] {
         self
@@ -652,7 +833,11 @@ impl<'a> TryFrom<&'a [u8]> for PageAligned<&'a [u8]> {
         PageAligned::check(buffer)
     }
 }
-impl sealed::Sealed for &mut [u8] {}
+impl sealed::Sealed for &mut [u8] {
+    fn extent(&self) -> (*const u8, usize) {
+        (self.as_ptr(), self.len())
+    }
+}
 impl PageSource for &mut [u8] {
     fn source_bytes(&self) -> &[u8] {
         self
@@ -667,7 +852,11 @@ impl<'a> TryFrom<&'a mut [u8]> for PageAligned<&'a mut [u8]> {
 
 // An `AlignedBuf` (and so a `PooledBuf`) may have been made with an alignment below the page
 // size, so these are checked too; with `align >= page_size()` the check cannot fail.
-impl sealed::Sealed for AlignedBuf {}
+impl sealed::Sealed for AlignedBuf {
+    fn extent(&self) -> (*const u8, usize) {
+        (self.as_ptr(), self.len())
+    }
+}
 impl PageSource for AlignedBuf {
     fn source_bytes(&self) -> &[u8] {
         self.as_slice()
@@ -679,7 +868,11 @@ impl TryFrom<AlignedBuf> for PageAligned<AlignedBuf> {
         PageAligned::check(buffer)
     }
 }
-impl sealed::Sealed for PooledBuf {}
+impl sealed::Sealed for PooledBuf {
+    fn extent(&self) -> (*const u8, usize) {
+        (self.as_ptr(), self.len())
+    }
+}
 impl PageSource for PooledBuf {
     fn source_bytes(&self) -> &[u8] {
         self.as_slice()
@@ -727,11 +920,11 @@ pub struct PageAligned<T: PageSource>(T);
 
 impl<T: PageSource> PageAligned<T> {
     fn check(buffer: T) -> Result<Self, NotPageAligned<T>> {
-        let bytes = buffer.source_bytes();
-        if is_page_aligned(bytes) {
+        let (ptr, len) = buffer.extent();
+        if len == 0 || address_is_page_aligned(ptr) {
             Ok(Self(buffer))
         } else {
-            let offset = bytes.as_ptr() as usize % page_size();
+            let offset = ptr as usize % page_size();
             Err(NotPageAligned {
                 offset,
                 page_size: page_size(),
@@ -1039,7 +1232,7 @@ unsafe impl zstd::zstd_safe::WriteBuf for PageVec {
 
 /// Ask for huge pages for the whole ones inside `ptr..ptr + len`: a large new buffer costs a
 /// page fault for every page of it.
-fn advise_huge_pages(ptr: *mut u8, len: usize) {
+pub(crate) fn advise_huge_pages(ptr: *mut u8, len: usize) {
     #[cfg(target_os = "linux")]
     {
         let before = ptr.align_offset(HUGE_PAGE_BYTES);
@@ -1051,6 +1244,14 @@ fn advise_huge_pages(ptr: *mut u8, len: usize) {
     }
     #[cfg(not(target_os = "linux"))]
     let _ = (ptr, len);
+}
+
+/// `value` as pretty JSON, written straight into a page-aligned buffer: what s3dlio builds and
+/// puts itself must never be refused as the caller's unaligned memory.
+pub(crate) fn page_json<T: serde::Serialize>(value: &T) -> serde_json::Result<Bytes> {
+    let mut out = PageVec::new();
+    serde_json::to_writer_pretty(&mut out, value)?;
+    Ok(out.into_bytes())
 }
 
 /// `src` copied into a page-aligned buffer, for the places that have to copy anyway.

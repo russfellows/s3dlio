@@ -140,6 +140,11 @@ async fn cancelling_a_put_that_waits_for_buffers_leaves_the_old_object_intact_bo
         .expect("seed x");
     let fresh_name = format!("direct://{base}/never-written.bin");
 
+    // B's and C's data is made before A starts: made in their tasks it took a debug build longer
+    // than A's whole write, so there was nothing left to queue behind.
+    let b_data = Bytes::from(pattern(5 * MIB, 3));
+    let c_data = Bytes::from(pattern(5 * MIB, 4));
+
     // A: a long PUT that holds the only pair of this node.
     let before = bounce_stats();
     let a_uri = format!("direct://{base}/y.bin");
@@ -157,12 +162,12 @@ async fn cancelling_a_put_that_waits_for_buffers_leaves_the_old_object_intact_bo
     let b = {
         let store = store.clone();
         let x = x.clone();
-        tokio::spawn(async move { store.put(&x, Bytes::from(pattern(5 * MIB, 3))).await })
+        tokio::spawn(async move { store.put(&x, b_data).await })
     };
     let c = {
         let store = store.clone();
         let n = fresh_name.clone();
-        tokio::spawn(async move { store.put(&n, Bytes::from(pattern(5 * MIB, 4))).await })
+        tokio::spawn(async move { store.put(&n, c_data).await })
     };
     // Both are really queued for buffers (not merely spawned): deterministic, no sleeping.
     wait_for("B and C to queue", || {

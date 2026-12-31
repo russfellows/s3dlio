@@ -5,6 +5,19 @@
 **Read this before you update.** `direct://` no longer falls back to buffered I/O. The same seed gives other data than before. `put()` makes data
 for every object, so it needs memory for `max_in_flight` objects. A few public Rust constants of the old data generators are gone.
 
+### Changed — buffers above 32 MiB are recycled
+
+A buffer of more than 32 MiB (less three pages) is mapped by the system allocator and faulted in page by page every time
+one is made. Such buffers, up to 64 MiB, are now kept when dropped and given to the next one of a near size: whole-object
+and range reads that go into one buffer, and generated data. Reads that are assembled from ranges (the range engine, the
+concurrent ranged S3 download, ranged Azure reads) still take fresh memory, and smaller and larger buffers are left to
+the allocator. Nothing waits for a buffer, and holding results for as long as you like costs nobody else. Each process
+keeps at most 1 GiB idle, or 1/32 of its memory (the machine's, or the tightest control-group limit on it) if that is
+less. What has been idle for 5 s is freed and handed back to the system, also by a process that has gone quiet (a thread
+does it, and ends when nothing is idle). `S3DLIO_BUFFER_RESERVE_MB` sets the bound; 0 turns recycling off. New in Rust:
+`memory::buffer_reserve_stats()` and `memory::set_buffer_reserve_limit()` (lowering it frees the excess at once). This
+relies on how glibc behaves; with another allocator everything is as correct, and speed depends on that allocator.
+
 ### Added — a `direct://` transfer says whether unaligned memory cost a copy
 
 `ObjectStore::put_with_report` (a default method: stores that do not report say "unknown"), the `TransferReport` it
@@ -16,17 +29,20 @@ existing changes its signature.
 `warn` (default: use it, copy it, say so once per process), `allow`, or `error` (refuse before any I/O). It covers
 the source of `put`, the destination of `get_into`, and `generate_into_buffer`. New in Rust:
 `memory::UnalignedPolicy`, `memory::UnalignedBuffer`, `FileSystemConfig::unaligned_buffers` (code that builds that
-struct field by field must add it or use `..Default::default()`).
+struct field by field must add it or use `..Default::default()`). It is about the caller's memory only: what s3dlio
+builds and puts itself (checkpoint manifests and markers, uploaded files, the S3 connector writers) starts on a page.
 
 ### Changed — `direct://` range reads and the range engine copy nothing (#312)
 
 - The range engine reads each range straight into the result; before, every byte was copied once from a read buffer.
   Its ranges are made whole pages. Only a last partial page is copied.
 - `get_range` returns the aligned buffer it read into, also on a store with a `buffer_pool`; before, it copied the
-  range out of a pooled buffer. The pool no longer serves these reads (it still bounds reads larger than a pooled
-  buffer).
-- Every result of a `file://` or `direct://` read through this store starts on a page, buffered reads included. The exception is a direct
-  `get_range` at an offset that is not on a page: the result is a view into the pages that were read, not a copy.
+  range out of a pooled buffer. The pool no longer serves these reads, so it no longer limits how many run at once
+  (32 with `FileSystemConfig::direct_io()`); it still limits reads larger than a pooled buffer. The memory of results
+  is the caller's; what is kept after they are dropped is bounded by the buffer reserve (above).
+- Every result of a `file://` or `direct://` read through this store starts on a page, buffered reads included. The
+  exception is a direct `get_range` at an offset that is not on a page: the result is a view into the pages that were
+  read, not a copy.
 
 ### Changed — every buffer s3dlio allocates for data starts on a page (#312, first part)
 

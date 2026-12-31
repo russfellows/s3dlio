@@ -370,8 +370,9 @@ impl<'a> Writer<'a> {
     pub async fn write_manifest(&self, layout: &KeyLayout, manifest: &Manifest) -> Result<String> {
         let manifest_key = layout.manifest_key();
         let uri = layout.to_uri(&self.base_uri, &manifest_key);
-        let bytes = serde_json::to_vec_pretty(manifest)?;
-        self.store.put(&uri, Bytes::from(bytes)).await?;
+        self.store
+            .put(&uri, crate::memory::page_json(manifest)?)
+            .await?;
         Ok(manifest_key)
     }
 

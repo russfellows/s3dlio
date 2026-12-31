@@ -5654,10 +5654,10 @@ pub async fn generic_upload_files_with_summary<P: AsRef<Path>>(
             let _permit = sem.acquire_owned().await.unwrap();
 
             // Read file data
-            let data = tokio::fs::read(&path).await?;
+            let data = crate::memory::read_file(path.clone()).await?;
 
             // Upload via ObjectStore trait
-            store.put(&dest_uri, Bytes::from(data)).await?;
+            store.put(&dest_uri, data).await?;
 
             debug!("finished upload of {:?} → {}", path, dest_uri);
 

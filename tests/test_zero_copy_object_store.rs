@@ -107,6 +107,8 @@ struct Measure {
 
 /// Run `fut`, measuring this thread's allocations while it runs.
 async fn measured<T>(fut: impl std::future::Future<Output = T>) -> (T, Measure) {
+    // Recycling off: a recycled buffer is not allocated, so it would not be counted.
+    s3dlio::memory::set_buffer_reserve_limit(0);
     LIVE.with(|l| l.set(0));
     PEAK.with(|p| p.set(0));
     LARGE.with(|c| c.set(0));

@@ -11,6 +11,31 @@ pub const HUGE_PAGE_MIN_BYTES: usize = 32 * 1024 * 1024;
 /// Size of a huge page.
 pub const HUGE_PAGE_BYTES: usize = 2 * 1024 * 1024;
 
+/// The buffer reserve (`buffer_reserve.rs`) recycles only what the system allocator does not.
+/// glibc keeps and reuses a freed block only up to its largest dynamic `mmap` threshold, this
+/// (on 64-bit); a larger one is mapped and faulted in anew every time.
+pub const ALLOCATOR_REUSE_MAX_BYTES: usize = 32 * 1024 * 1024;
+/// So that no size falls between the two: a request is a page larger than the buffer, plus the
+/// allocator's header, rounded to pages. Measured (glibc 2.39): 3 pages below the threshold
+/// is still reused, 2 pages below is not.
+pub const RESERVE_BORDER_PAGES: usize = 3;
+/// Its size classes: the smallest, the step between them (at most a quarter of waste), the
+/// largest. A larger buffer is too much to keep, and is mapped anew as a `Vec` of its size is.
+pub const RESERVE_FIRST_CLASS_BYTES: usize = ALLOCATOR_REUSE_MAX_BYTES;
+pub const RESERVE_CLASS_STEP_BYTES: usize = 8 * 1024 * 1024;
+pub const RESERVE_MAX_BYTES: usize = 64 * 1024 * 1024;
+/// The most it keeps idle: this many bytes, or one part in `RESERVE_MEMORY_SHARE` of the memory,
+/// whichever is less.
+pub const RESERVE_LIMIT_BYTES: usize = 1024 * 1024 * 1024;
+pub const RESERVE_MEMORY_SHARE: usize = 32;
+/// Idle this long, memory is given back to the system; looked for this often.
+pub const RESERVE_IDLE_SECS: u64 = 5;
+pub const RESERVE_SWEEP_SECS: u64 = 1;
+/// Independent parts, so that threads seldom meet.
+pub const RESERVE_SHARDS: usize = 16;
+/// Environment variable: MiB the reserve may keep idle; 0 turns it off.
+pub const ENV_BUFFER_RESERVE_MB: &str = "S3DLIO_BUFFER_RESERVE_MB";
+
 /// Default buffer alignment for I/O operations (same as page size)
 pub const DEFAULT_BUFFER_ALIGNMENT: usize = DEFAULT_PAGE_SIZE;
 
