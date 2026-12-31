@@ -12,7 +12,9 @@
 //   * the process-wide `direct_io_counters()` tick (a direct PUT/GET) and the fallback counters
 //     do not; the bounce pool (`bounce_stats()`) served the padded final block / the tail;
 //   * PAGE-CACHE proof: after the operation the file has no page in the page cache (`mincore`
-//     on a shared mapping), which is what buffered I/O would leave behind.
+//     on a shared mapping), which is what buffered I/O would leave behind (after a PUT or a
+//     streaming write of an odd size the last page is allowed: see
+//     `only_the_truncated_page_is_cached`).
 // get_into additionally checks that the caller's canary bytes around the destination are
 // untouched.
 //
@@ -75,9 +77,25 @@ fn bounce_uses(a: &Snap, b: &Snap, d: usize) -> u64 {
         + (b.pool.small_private[d] - a.pool.small_private[d])
 }
 
-/// How many pages of `path` are resident in the page cache (`mincore` on a shared mapping, which
-/// does not itself fault anything in).
+/// How many pages of `path` are resident in the page cache.
 fn resident_pages(path: &Path) -> usize {
+    resident(path).iter().filter(|r| **r).count()
+}
+
+/// Whether only what truncating a padded file can leave behind is in the page cache after a PUT
+/// or a streaming write. A size that is not a multiple of the page size is written as whole pages
+/// and truncated to its exact size, and some file systems (XFS) zero the end of the last block
+/// through the page cache then. That is the kernel's doing, not a transfer by s3dlio, and it can
+/// only be the last, partly used page. ext4 leaves nothing.
+fn only_the_truncated_page_is_cached(path: &Path, len: usize) -> bool {
+    let pages = resident(path);
+    let allowed = usize::from(len % PAGE != 0);
+    pages.iter().rev().skip(allowed).all(|cached| !cached)
+}
+
+/// Which pages of `path` are resident in the page cache (`mincore` on a shared mapping, which
+/// does not itself fault anything in).
+fn resident(path: &Path) -> Vec<bool> {
     let file = std::fs::File::open(path).unwrap();
     let len = file.metadata().unwrap().len() as usize;
     assert!(len > 0);
@@ -98,7 +116,7 @@ fn resident_pages(path: &Path) -> usize {
         libc::munmap(p, len);
         assert_eq!(rc, 0, "mincore");
     }
-    vec.iter().filter(|b| **b & 1 == 1).count()
+    vec.iter().map(|b| b & 1 == 1).collect()
 }
 
 /// Write `data` with ordinary I/O, make it durable and drop it from the page cache, so a read
@@ -178,9 +196,8 @@ fn check_put(
         "{what} {len}: no buffered fallback"
     );
     // Checked BEFORE the content is read back (a buffered read would populate the cache).
-    soft_eq!(
-        resident_pages(&path),
-        0,
+    soft!(
+        only_the_truncated_page_is_cached(&path, len),
         "{what} {len}: the page cache holds pages of the file, so some bytes were not O_DIRECT"
     );
     soft!(
