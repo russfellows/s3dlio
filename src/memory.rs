@@ -517,6 +517,247 @@ pub fn check_caller_buffer(ptr: *const u8, len: usize, what: &str) -> bool {
     aligned
 }
 
+mod sealed {
+    pub trait Sealed {}
+}
+
+/// The buffer types that [`PageAligned`] can hold: ones that give the same memory on every
+/// call. Sealed, because a type of anyone's could answer the check with one buffer and hand out
+/// another later.
+pub trait PageSource: sealed::Sealed {
+    /// The buffer's bytes.
+    fn source_bytes(&self) -> &[u8];
+}
+
+macro_rules! page_sources {
+    ($($t:ty),+) => {$(
+        impl sealed::Sealed for $t {}
+        impl PageSource for $t {
+            fn source_bytes(&self) -> &[u8] {
+                self.as_ref()
+            }
+        }
+        impl TryFrom<$t> for PageAligned<$t> {
+            type Error = NotPageAligned<$t>;
+            fn try_from(buffer: $t) -> Result<Self, Self::Error> {
+                PageAligned::check(buffer)
+            }
+        }
+    )+};
+}
+
+page_sources!(Bytes, Vec<u8>);
+
+impl sealed::Sealed for &[u8] {}
+impl PageSource for &[u8] {
+    fn source_bytes(&self) -> &[u8] {
+        self
+    }
+}
+impl<'a> TryFrom<&'a [u8]> for PageAligned<&'a [u8]> {
+    type Error = NotPageAligned<&'a [u8]>;
+    fn try_from(buffer: &'a [u8]) -> Result<Self, Self::Error> {
+        PageAligned::check(buffer)
+    }
+}
+impl sealed::Sealed for &mut [u8] {}
+impl PageSource for &mut [u8] {
+    fn source_bytes(&self) -> &[u8] {
+        self
+    }
+}
+impl<'a> TryFrom<&'a mut [u8]> for PageAligned<&'a mut [u8]> {
+    type Error = NotPageAligned<&'a mut [u8]>;
+    fn try_from(buffer: &'a mut [u8]) -> Result<Self, Self::Error> {
+        PageAligned::check(buffer)
+    }
+}
+
+// An `AlignedBuf` (and so a `PooledBuf`) may have been made with an alignment below the page
+// size, so these are checked too; with `align >= page_size()` the check cannot fail.
+impl sealed::Sealed for AlignedBuf {}
+impl PageSource for AlignedBuf {
+    fn source_bytes(&self) -> &[u8] {
+        self.as_slice()
+    }
+}
+impl TryFrom<AlignedBuf> for PageAligned<AlignedBuf> {
+    type Error = NotPageAligned<AlignedBuf>;
+    fn try_from(buffer: AlignedBuf) -> Result<Self, Self::Error> {
+        PageAligned::check(buffer)
+    }
+}
+impl sealed::Sealed for PooledBuf {}
+impl PageSource for PooledBuf {
+    fn source_bytes(&self) -> &[u8] {
+        self.as_slice()
+    }
+}
+impl TryFrom<PooledBuf> for PageAligned<PooledBuf> {
+    type Error = NotPageAligned<PooledBuf>;
+    fn try_from(buffer: PooledBuf) -> Result<Self, Self::Error> {
+        PageAligned::check(buffer)
+    }
+}
+
+/// A buffer that is known to start on a page: the only way to make one is the check.
+///
+/// ```no_run
+/// use s3dlio::memory::{page_size, AlignedBuf, PageAligned};
+/// use s3dlio::object_store::{store_for_uri, ObjectStore};
+///
+/// # async fn run() -> anyhow::Result<()> {
+/// let mut buffer = AlignedBuf::new(8 << 20, page_size())?;
+/// buffer.as_mut_slice().fill(7);
+/// let aligned = PageAligned::try_from(buffer).map_err(|e| anyhow::anyhow!("{e}"))?;
+/// let uri = "direct:///mnt/data/object";
+/// store_for_uri(uri)?.put(uri, aligned.into()).await?; // no copy
+/// # Ok(())
+/// # }
+/// ```
+///
+/// It cannot be built around the check:
+///
+/// ```compile_fail
+/// let unchecked = s3dlio::memory::PageAligned(bytes::Bytes::new());
+/// ```
+///
+/// and the buffer inside cannot be moved, for example by growing a `Vec`:
+///
+/// ```compile_fail
+/// let mut aligned = s3dlio::memory::PageAligned::try_from(Vec::<u8>::new()).unwrap();
+/// aligned.push(1);
+/// ```
+///
+/// Slicing gives a plain `&[u8]`; check the slice again if the type is wanted.
+#[derive(Debug)]
+pub struct PageAligned<T: PageSource>(T);
+
+impl<T: PageSource> PageAligned<T> {
+    fn check(buffer: T) -> Result<Self, NotPageAligned<T>> {
+        let bytes = buffer.source_bytes();
+        if is_page_aligned(bytes) {
+            Ok(Self(buffer))
+        } else {
+            let offset = bytes.as_ptr() as usize % page_size();
+            Err(NotPageAligned {
+                offset,
+                page_size: page_size(),
+                buffer,
+            })
+        }
+    }
+
+    pub fn as_slice(&self) -> &[u8] {
+        self.0.source_bytes()
+    }
+
+    /// The buffer back.
+    pub fn into_inner(self) -> T {
+        self.0
+    }
+}
+
+impl<T: PageSource> std::ops::Deref for PageAligned<T> {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        self.as_slice()
+    }
+}
+
+impl Clone for PageAligned<Bytes> {
+    fn clone(&self) -> Self {
+        Self(self.0.clone()) // the same memory
+    }
+}
+
+impl PageAligned<Vec<u8>> {
+    pub fn as_mut_slice(&mut self) -> &mut [u8] {
+        &mut self.0
+    }
+}
+
+impl PageAligned<&mut [u8]> {
+    pub fn as_mut_slice(&mut self) -> &mut [u8] {
+        self.0
+    }
+}
+
+impl PageAligned<AlignedBuf> {
+    pub fn as_mut_slice(&mut self) -> &mut [u8] {
+        self.0.as_mut_slice()
+    }
+}
+
+impl PageAligned<PooledBuf> {
+    pub fn as_mut_slice(&mut self) -> &mut [u8] {
+        self.0.as_mut_slice()
+    }
+}
+
+/// Into `Bytes` over the same memory: no copy.
+impl From<PageAligned<Bytes>> for Bytes {
+    fn from(aligned: PageAligned<Bytes>) -> Bytes {
+        aligned.0
+    }
+}
+
+impl From<PageAligned<Vec<u8>>> for Bytes {
+    fn from(aligned: PageAligned<Vec<u8>>) -> Bytes {
+        Bytes::from(aligned.0)
+    }
+}
+
+impl From<PageAligned<AlignedBuf>> for Bytes {
+    fn from(aligned: PageAligned<AlignedBuf>) -> Bytes {
+        Bytes::from_owner(Owned(aligned.0))
+    }
+}
+
+/// The pool gets the buffer back when the last clone of the `Bytes` is dropped.
+impl From<PageAligned<PooledBuf>> for Bytes {
+    fn from(aligned: PageAligned<PooledBuf>) -> Bytes {
+        Bytes::from_owner(Owned(aligned.0))
+    }
+}
+
+struct Owned<T: PageSource>(T);
+
+impl<T: PageSource> AsRef<[u8]> for Owned<T> {
+    fn as_ref(&self) -> &[u8] {
+        self.0.source_bytes()
+    }
+}
+
+/// The buffer does not start on a page. It is handed back.
+pub struct NotPageAligned<T> {
+    /// How far past a page boundary the buffer starts.
+    pub offset: usize,
+    pub page_size: usize,
+    pub buffer: T,
+}
+
+impl<T> std::fmt::Debug for NotPageAligned<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NotPageAligned")
+            .field("offset", &self.offset)
+            .field("page_size", &self.page_size)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<T> std::fmt::Display for NotPageAligned<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "buffer starts {} bytes past a {}-byte page boundary",
+            self.offset, self.page_size
+        )
+    }
+}
+
+impl<T> std::error::Error for NotPageAligned<T> {}
+
 /// An append-only buffer whose first byte is on a page, growing like a `Vec<u8>` (amortised,
 /// each growth copies what is there). Only bytes that were written can be read.
 #[derive(Debug)]

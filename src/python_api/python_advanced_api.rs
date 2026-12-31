@@ -7,6 +7,7 @@
 
 use crate::memory::PageZeroed;
 use bytes::Bytes;
+use pyo3::buffer::PyUntypedBuffer;
 use pyo3::exceptions::PyRuntimeError;
 use pyo3::ffi;
 use pyo3::prelude::*;
@@ -251,6 +252,21 @@ pub fn aligned_buffer(py: Python<'_>, size: usize) -> PyResult<Py<PyReservedBuff
         pyo3::exceptions::PyMemoryError::new_err(format!("cannot allocate {size} bytes"))
     })?;
     Py::new(py, PyReservedBuffer::new(Arc::new(block)))
+}
+
+/// Whether `buffer` (anything with the buffer protocol, read-only too) starts on a page.
+///
+/// An empty buffer does. A non-contiguous one (a strided NumPy view) is not one block of
+/// memory and so is reported as not aligned. `TypeError` for anything without the buffer
+/// protocol.
+#[pyfunction]
+pub fn is_page_aligned(buffer: &Bound<'_, PyAny>) -> PyResult<bool> {
+    let view = PyUntypedBuffer::get(buffer)?;
+    if view.len_bytes() == 0 {
+        return Ok(true);
+    }
+    Ok((view.is_c_contiguous() || view.is_fortran_contiguous())
+        && crate::memory::address_is_page_aligned(view.buf_ptr() as *const u8))
 }
 
 /// Streaming S3 multipart uploader.
@@ -878,6 +894,7 @@ pub fn register_advanced_functions(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyMultipartUploadWriter>()?;
     m.add_class::<PyReservedBuffer>()?;
     m.add_function(wrap_pyfunction!(aligned_buffer, m)?)?;
+    m.add_function(wrap_pyfunction!(is_page_aligned, m)?)?;
     m.add("PAGE_SIZE", crate::memory::page_size())?;
     m.add_function(wrap_pyfunction!(_mpu_coalesce_below, m)?)?;
 

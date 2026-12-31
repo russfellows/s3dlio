@@ -32,6 +32,7 @@ pub mod download;
 pub mod fork_guard; // #297: fork-aware process-global state (ForkCell, Guarded, ForkStamp)
 
 pub mod memory;
+pub use memory::{is_page_aligned, NotPageAligned, PageAligned, PageSource};
 pub mod object_size_cache; // v0.9.10: Pre-stat size caching for benchmarking
 pub mod progress;
 // NOTE: sharded_client.rs and range_engine.rs (the S3-specific variant) were
