@@ -28,6 +28,7 @@ use crate::constants::{
 };
 use crate::object_store::{
     CompressionConfig, HeadMetadata, ObjectMetadata, ObjectStore, ObjectWriter, ReceiveProgress,
+    TransferReport,
 };
 
 /// Configuration options for FileSystem operations
@@ -302,6 +303,34 @@ static DIRECT_GETS: AtomicU64 = AtomicU64::new(0);
 /// Count one `get_into` that was carried out with O_DIRECT reads.
 pub(crate) fn note_direct_get() {
     DIRECT_GETS.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Process-wide totals of the `direct://` transfers of the caller's memory (`put`, `get_into`)
+/// that succeeded. Read them before and after a run. More may be added.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct DirectTransferCounters {
+    /// Transfers.
+    pub transfers: u64,
+    /// Of them, those that copied because the caller's memory did not start on a page.
+    pub copied_because_unaligned: u64,
+}
+
+static TRANSFERS: AtomicU64 = AtomicU64::new(0);
+static COPIED_UNALIGNED: AtomicU64 = AtomicU64::new(0);
+
+/// Count one successful transfer of the caller's memory.
+fn note_transfer(copied_because_unaligned: bool) {
+    TRANSFERS.fetch_add(1, Ordering::Relaxed);
+    COPIED_UNALIGNED.fetch_add(u64::from(copied_because_unaligned), Ordering::Relaxed);
+}
+
+/// Snapshot of the process-wide [`DirectTransferCounters`].
+pub fn direct_transfer_counters() -> DirectTransferCounters {
+    DirectTransferCounters {
+        transfers: TRANSFERS.load(Ordering::Relaxed),
+        copied_because_unaligned: COPIED_UNALIGNED.load(Ordering::Relaxed),
+    }
 }
 
 /// Snapshot of the process-wide [`DirectIoCounters`].
@@ -2202,7 +2231,10 @@ impl ObjectStore for ConfigurableFileSystemObjectStore {
             uri,
             dst.len()
         );
-        self.check_caller_memory(dst.as_ptr(), dst.len(), "get_into")?;
+        let copied = self.check_caller_memory(dst.as_ptr(), dst.len(), "get_into")?;
+        if let Some(copied) = copied {
+            progress.set_copied_because_unaligned(copied);
+        }
         let spec = crate::file_get_into::LocalRead {
             path: &path,
             provider: crate::file_get_into::provider_of(uri),
@@ -2215,7 +2247,11 @@ impl ObjectStore for ConfigurableFileSystemObjectStore {
                 }),
             page_cache: None,
         };
-        crate::file_get_into::get_into(&spec, dst, progress).await
+        crate::file_get_into::get_into(&spec, dst, progress).await?;
+        if let Some(copied) = copied {
+            note_transfer(copied);
+        }
+        Ok(())
     }
 
     /// Typed HEAD from `stat`: `Ok(None)` for a missing file, an error for a directory.
@@ -2250,6 +2286,10 @@ impl ObjectStore for ConfigurableFileSystemObjectStore {
     }
 
     async fn put(&self, uri: &str, data: Bytes) -> Result<()> {
+        self.put_with_report(uri, data).await.map(drop)
+    }
+
+    async fn put_with_report(&self, uri: &str, data: Bytes) -> Result<TransferReport> {
         if !Self::is_valid_file_uri(uri) {
             bail!("FileSystemObjectStore expected file:// or direct:// URI");
         }
@@ -2260,9 +2300,15 @@ impl ObjectStore for ConfigurableFileSystemObjectStore {
             data.len()
         );
 
-        self.check_caller_memory(data.as_ptr(), data.len(), "put")?;
+        let copied = self.check_caller_memory(data.as_ptr(), data.len(), "put")?;
         // Bytes→&[u8] via .as_ref() is zero-copy (just returns pointer to Arc'd buffer)
-        self.write_file_direct(&path, data).await
+        self.write_file_direct(&path, data).await?;
+        if let Some(copied) = copied {
+            note_transfer(copied);
+        }
+        Ok(TransferReport {
+            copied_because_unaligned: copied,
+        })
     }
 
     async fn put_multipart(&self, uri: &str, data: Bytes, part_size: Option<usize>) -> Result<()> {

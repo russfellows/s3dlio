@@ -54,7 +54,9 @@
 //! # }
 //! ```
 
-use crate::object_store::{store_for_uri, ObjectMetadata, ObjectStore, S3ObjectStore};
+use crate::object_store::{
+    store_for_uri, ObjectMetadata, ObjectStore, S3ObjectStore, TransferReport,
+};
 use anyhow::{anyhow, Context, Result};
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -1088,6 +1090,10 @@ impl ObjectStore for MultiEndpointStore {
     }
 
     async fn put(&self, uri: &str, data: Bytes) -> Result<()> {
+        self.put_with_report(uri, data).await.map(drop)
+    }
+
+    async fn put_with_report(&self, uri: &str, data: Bytes) -> Result<TransferReport> {
         crate::s3_logger::scope_call_logger(self.logger.clone(), async move {
             let endpoint = self.select_endpoint();
             let effective_uri = self.rewrite_uri_for_endpoint(uri, endpoint);
@@ -1102,7 +1108,7 @@ impl ObjectStore for MultiEndpointStore {
 
             let data_len = data.len() as u64;
             // Bytes is zero-copy (reference counted, can be cloned cheaply)
-            let result = endpoint.store.put(&effective_uri, data).await;
+            let result = endpoint.store.put_with_report(&effective_uri, data).await;
 
             endpoint
                 .stats

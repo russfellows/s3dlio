@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Added — a `direct://` transfer says whether unaligned memory cost a copy
+
+`ObjectStore::put_with_report` (a default method: stores that do not report say "unknown"), the `TransferReport` it
+returns, `ReceiveProgress::copied_because_unaligned()`, and `direct_transfer_counters()` (process-wide totals). Nothing
+existing changes its signature.
+
 ### Added — `S3DLIO_DIRECT_IO_UNALIGNED`: what `direct://` does with unaligned caller memory
 
 `warn` (default: use it, copy it, say so once per process), `allow`, or `error` (refuse before any I/O). It covers

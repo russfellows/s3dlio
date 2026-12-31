@@ -804,6 +804,12 @@ s3dlio.is_page_aligned(memoryview(buf)[1:])    # False
   `get_into_async` destinations).
 * `is_page_aligned(obj)` takes anything with the buffer protocol, read-only too. An empty buffer is aligned; a
   non-contiguous one (a strided view) is not; `TypeError` for other objects.
+* Rust can ask afterwards whether an unaligned source or destination cost a copy:
+  `ObjectStore::put_with_report(uri, data)` returns a `TransferReport` (`copied_because_unaligned`: `None` where the
+  store does not say; `direct://` does, also through the logging and multi-endpoint wrappers),
+  `ReceiveProgress::copied_because_unaligned()` the same for `get_into`, and
+  `file_store_direct::direct_transfer_counters()` gives process-wide totals of `put` and `get_into` transfers, and of
+  those that copied, to read before and after a run.
 * Rust: `s3dlio::memory::is_page_aligned(&[u8])`, and `s3dlio::PageAligned<T>` (for `Bytes`, `&[u8]`,
   `&mut [u8]`, `Vec<u8>`, `AlignedBuf`, `PooledBuf`), which can only be made by the check and turns into `Bytes`
   without a copy, for `put`.

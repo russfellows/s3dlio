@@ -21,9 +21,13 @@
 // The counter survives errors and cancellation, so a failed read still says
 // which positions were touched.  It never says the data is valid.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 use std::sync::OnceLock;
 use std::time::SystemTime;
+
+const COPIED_UNKNOWN: u8 = 0;
+const COPIED_NO: u8 = 1;
+const COPIED_YES: u8 = 2;
 
 /// Progress of one receive, readable while it runs and after it fails or is
 /// cancelled.
@@ -40,12 +44,29 @@ pub struct ReceiveProgress {
     filled: AtomicU64,
     /// When the first byte was written, for the op-log first-byte column.
     first_byte: OnceLock<SystemTime>,
+    /// One of the `COPIED_` values.
+    copied_because_unaligned: AtomicU8,
 }
 
 impl ReceiveProgress {
     /// A progress record with nothing filled and no first byte.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Whether s3dlio copied because the destination did not start on a page. `None` until a
+    /// store says (only `direct://` does).
+    pub fn copied_because_unaligned(&self) -> Option<bool> {
+        match self.copied_because_unaligned.load(Ordering::Relaxed) {
+            COPIED_UNKNOWN => None,
+            said => Some(said == COPIED_YES),
+        }
+    }
+
+    /// Set by the store that fills the destination.
+    pub(crate) fn set_copied_because_unaligned(&self, copied: bool) {
+        let said = if copied { COPIED_YES } else { COPIED_NO };
+        self.copied_because_unaligned.store(said, Ordering::Relaxed);
     }
 
     /// The distinct destination positions filled so far.
