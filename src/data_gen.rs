@@ -66,6 +66,34 @@ pub fn generate_object(cfg: &Config) -> anyhow::Result<Bytes> {
     Ok(object)
 }
 
+/// Makes the data of each object when its upload starts, so that at most as many objects are in
+/// memory as uploads run at once.
+pub struct PerObjectData {
+    config: std::sync::Arc<Config>,
+    /// The first object is made at once: a config that cannot work fails before any upload.
+    first: std::sync::Mutex<Option<Bytes>>,
+}
+
+impl PerObjectData {
+    pub fn new(config: Config) -> anyhow::Result<Self> {
+        let first = generate_object(&config)?;
+        Ok(Self {
+            config: std::sync::Arc::new(config),
+            first: std::sync::Mutex::new(Some(first)),
+        })
+    }
+
+    /// The data of the next object, generated off the async threads.
+    pub async fn next(&self) -> anyhow::Result<Bytes> {
+        let first = self.first.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(first) = first {
+            return Ok(first);
+        }
+        let config = std::sync::Arc::clone(&self.config);
+        tokio::task::spawn_blocking(move || generate_object(&config)).await?
+    }
+}
+
 // =============================================================================
 // Random data in memory of its own, or of the caller
 // =============================================================================

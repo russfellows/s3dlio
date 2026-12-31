@@ -11,6 +11,9 @@ Three places made data with code of their own. All generated data now comes from
   faster and larger than it is. The data now does not compress unless `compress_factor` asks for it.
 - **`generate_npz_bytes()`** made the same bytes in every call, so all files of one shape were identical, and storage that
   deduplicates kept one of them. Every file now has data of its own.
+- **`put()`, `put_async()` and `s3-cli put` with more than one object** made one buffer and sent it to all of them. Each object now has data
+  of its own, made when its upload starts. So as many objects are in memory as uploads run at once (`max_in_flight`, `--jobs`): lower
+  that for very large objects.
 - `dedup_factor` counts in blocks of 1 MiB everywhere (`fill_controlled_data()`: 4 KiB before).
 - `data_gen_mode`, `data_gen_algorithm` and `chunk_size` are still accepted; they made no other data and now have no effect.
 - Removed: the constants `BASE_BLOCK`, `A_BASE_BLOCK`, `HALF_BLK` and `MOD_SIZE`, and the dependencies `rand_xoshiro` and `rand_pcg`.
